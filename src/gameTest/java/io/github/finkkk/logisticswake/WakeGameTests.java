@@ -81,7 +81,8 @@ public final class WakeGameTests {
                 var barrel = (BarrelBlockEntity) level.getBlockEntity(machine.east());
                 var iron = new ItemStack(Items.IRON_INGOT);
                 barrel.setItem(0, iron.copyWithCount(40));
-                var route = Warehouse.inspect(level, link, null);
+                var area = Warehouse.Area.at(linkPos);
+                var route = Warehouse.inspect(level, area, link, null);
                 test.assertTrue(route.input().equals(machine.east()) && route.end().equals(start.west(2)), "wrong route");
                 test.assertTrue(!LogisticsWake.usesNative(player, network), "wake ticket bypassed wake validation");
                 test.assertTrue(LogisticsWake.open(player, network), "automatic warehouse failed to open");
@@ -98,7 +99,7 @@ public final class WakeGameTests {
                 var controller = (BeltBlockEntity) level.getBlockEntity(start);
                 controller.beltLength = 9;
                 try {
-                    Warehouse.inspect(level, link, address);
+                    Warehouse.inspect(level, area, link, address);
                     test.fail("layout check missed crossing belt");
                 } catch (Warehouse.Refusal e) {
                     test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong crossing rejection");
@@ -154,11 +155,12 @@ public final class WakeGameTests {
         receiver.target = new ChainConveyorFrogportTarget(destination.subtract(receiverPos), 270, (BlockPos) null, false);
         receiver.addressFilter = "@*";
         receiver.target.register(receiver, level, receiverPos);
-        var route = Warehouse.inspect(level, link, "@WakeTest");
+        var area = Warehouse.Area.at(GlobalPos.of(level.dimension(), link));
+        var route = Warehouse.inspect(level, area, link, "@WakeTest");
         test.assertTrue(route.end().equals(takeoff), "did not resolve the frogport chain to its takeoff");
         outgoing.connections.add(new BlockPos(16, 0, 0));
         try {
-            Warehouse.inspect(level, link, "@WakeTest");
+            Warehouse.inspect(level, area, link, "@WakeTest");
             test.fail("accepted chain extending outside the warehouse");
         } catch (Warehouse.Refusal e) {
             test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong chain boundary rejection");
@@ -286,13 +288,61 @@ public final class WakeGameTests {
         var level = test.getLevel();
         var pos = new ChunkPos(137, -137);
         var key = new Warehouse.Area(level.dimension(), pos);
-        var tickets = new LogisticsWake.Tickets(level.getServer());
+        var tickets = new LogisticsWake.Tickets(level.getServer(), () -> 16);
         tickets.acquire(key);
         test.succeedWhen(() -> {
             test.assertTrue(tickets.ready(key), "remote ticket did not reach block ticking");
             test.assertTrue(!level.isPositionEntityTicking(pos.getMiddleBlockPosition(64)), "unexpected entity ticking");
             tickets.release(key);
         });
+    }
+
+    @GameTest(template = "empty")
+    public static void configurableSquaresShareChunkBudget(GameTestHelper test) {
+        var level = test.getLevel();
+        var center = new ChunkPos(136, -136);
+        var one = new Warehouse.Area(level.dimension(), center);
+        var two = one.withSide(2);
+        var three = one.withSide(3);
+        test.assertTrue(two.chunks().count() == 4 && three.chunks().count() == 9, "wrong square sizes");
+        var edge = new ChunkPos(center.x + 1, center.z + 1).getMiddleBlockPosition(90);
+        test.assertTrue(two.check(edge).equals(edge), "2x2 rejected its east-south corner");
+        try {
+            one.check(edge);
+            test.fail("1x1 accepted the same corner");
+        } catch (Warehouse.Refusal e) {
+            test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong boundary notice");
+        }
+        test.assertTrue(three.contains(new ChunkPos(center.x - 1, center.z - 1)), "3x3 was not centered");
+
+        var cap = new java.util.concurrent.atomic.AtomicInteger(4);
+        var tickets = new LogisticsWake.Tickets(level.getServer(), cap::get);
+        test.assertTrue(tickets.acquire(two) && tickets.count() == 4, "four-chunk wake did not fit");
+        test.assertTrue(!tickets.acquire(three) && tickets.count() == 4, "rejected area changed ticket count");
+        cap.set(9);
+        test.assertTrue(tickets.acquire(three) && tickets.count() == 9, "live limit or sharing failed");
+        tickets.release(two);
+        test.assertTrue(tickets.count() == 9, "shared chunks released too soon");
+        tickets.release(three);
+        test.assertTrue(tickets.count() == 0, "tickets leaked");
+
+        var dispatcher = level.getServer().getCommands().getDispatcher();
+        var owner = level.getServer().createCommandSourceStack();
+        for (String key : List.of("cooldownSeconds", "maxHoldSeconds", "maxChunks", "wakeChunkSide")) {
+            int value = switch (key) {
+                case "cooldownSeconds" -> 60;
+                case "maxHoldSeconds" -> 300;
+                case "maxChunks" -> 16;
+                default -> 1;
+            };
+            try {
+                test.assertTrue(dispatcher.execute("logisticswake config " + key + " " + value, owner) == 1,
+                    "could not apply " + key);
+            } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+                test.fail(e.getMessage());
+            }
+        }
+        test.succeed();
     }
 
     @GameTest(template = "empty")

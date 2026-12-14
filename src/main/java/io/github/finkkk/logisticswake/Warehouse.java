@@ -19,15 +19,31 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.*;
 import java.util.*;
+import java.util.stream.Stream;
 
 final class Warehouse {
-    static final String OUTSIDE = "起飞点或发货线路超出仓库区块，本次取货已取消";
+    static final String OUTSIDE = "起飞点或发货线路超出仓库唤醒范围，本次取货已取消";
     static final String MULTIPLE = "此频道绑定了多个仓库，无法临时加载，本次取货已取消";
     static final String INVALID = "仓库布局或动力已变化，请检查打包机、幻翼港口和起飞传送带";
-    record Area(ResourceKey<Level> dimension, ChunkPos chunk) {
+    record Area(ResourceKey<Level> dimension, ChunkPos chunk, int side) {
+        Area(ResourceKey<Level> dimension, ChunkPos chunk) { this(dimension, chunk, 1); }
         static Area at(GlobalPos pos) { return new Area(pos.dimension(), new ChunkPos(pos.pos())); }
+        Area withSide(int side) { return new Area(dimension, chunk, side); }
+
+        private int minX() { return chunk.x - (side - 1) / 2; }
+        private int minZ() { return chunk.z - (side - 1) / 2; }
+
+        Stream<ChunkPos> chunks() {
+            return ChunkPos.rangeClosed(new ChunkPos(minX(), minZ()),
+                new ChunkPos(minX() + side - 1, minZ() + side - 1));
+        }
+
+        boolean contains(ChunkPos pos) {
+            return pos.x >= minX() && pos.x < minX() + side && pos.z >= minZ() && pos.z < minZ() + side;
+        }
+
         BlockPos check(BlockPos pos) {
-            if (!chunk.equals(new ChunkPos(pos))) throw new Refusal(OUTSIDE);
+            if (!contains(new ChunkPos(pos))) throw new Refusal(OUTSIDE);
             return pos;
         }
     }
@@ -48,19 +64,19 @@ final class Warehouse {
         return area;
     }
 
-    static List<Route> inspectRoutes(ServerLevel level, Set<GlobalPos> links, UUID network, String address) {
+    static List<Route> inspectRoutes(ServerLevel level, Area area, Set<GlobalPos> links, UUID network, String address) {
         var routes = new ArrayList<Route>(links.size());
         for (GlobalPos link : links) {
-            Route route = inspect(level, link.pos(), address);
+            Route route = inspect(level, area, link.pos(), address);
             if (!route.network().equals(network)) throw new Refusal(INVALID);
             routes.add(route);
         }
         return routes;
     }
 
-    static Route inspect(ServerLevel level, BlockPos pos, String address) {
+    static Route inspect(ServerLevel level, Area area, BlockPos pos, String address) {
         var location = GlobalPos.of(level.dimension(), pos);
-        var area = Area.at(location);
+        area.check(pos);
         if (!(level.getBlockEntity(pos) instanceof PackagerLinkBlockEntity link))
             throw new Refusal("指定位置没有物流链接");
         BlockPos machine = area.check(pos.relative(PackagerLinkBlock.getConnectedDirection(link.getBlockState()).getOpposite()));

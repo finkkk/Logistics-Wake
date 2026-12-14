@@ -5,6 +5,7 @@ import com.simibubi.create.content.kinetics.belt.BeltBlockEntity;
 import com.simibubi.create.content.logistics.box.PackageItem;
 import com.simibubi.create.content.logistics.packager.InventorySummary;
 import com.simibubi.create.content.logistics.stockTicker.PackageOrderWithCrafts;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.yision.phantom.item.miniphantom.MiniPhantomItem;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
@@ -25,33 +26,43 @@ import net.neoforged.neoforge.event.server.*;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.IntSupplier;
 import static io.github.finkkk.logisticswake.Warehouse.*;
 import static net.minecraft.commands.Commands.literal;
+import static net.minecraft.commands.Commands.argument;
 
 @Mod("logisticswake")
 public final class LogisticsWake {
     private static final TicketType<ChunkPos> TICKET = TicketType.create("logisticswake", Comparator.comparingLong(ChunkPos::toLong));
     // Ticket level changes can remain queued until the next chunk tick.
-    private static final Set<Area> recentlyReleased = new HashSet<>();
+    private static final Set<WarehouseChunk> recentlyReleased = new HashSet<>();
+    private static Settings settings;
+    private static Tickets tickets;
     private static Leases<Area> leases;
     private static long now;
 
     public LogisticsWake(ModContainer container) {
-        var builder = new ModConfigSpec.Builder();
-        var cooldown = builder.defineInRange("cooldownSeconds", 60, 0, 86400);
-        var hold = builder.defineInRange("maxHoldSeconds", 300, 31, 86400);
-        var limit = builder.defineInRange("maxChunks", 16, 1, 1024);
-        container.registerConfig(ModConfig.Type.SERVER, builder.build());
+        settings = Settings.create();
+        container.registerConfig(ModConfig.Type.SERVER, settings.spec());
         var bus = NeoForge.EVENT_BUS;
         bus.addListener((RegisterCommandsEvent e) -> commands(e));
         bus.addListener((ServerStartedEvent e) -> {
             MinecraftServer server = e.getServer();
             now = 0;
-            leases = new Leases<>(new Tickets(server), limit.get(), hold.get() * 20L, cooldown.get() * 20L);
+            tickets = new Tickets(server, settings.limit()::get);
+            leases = new Leases<>(tickets, () -> settings.hold().get() * 20L, () -> settings.cooldown().get() * 20L);
         });
         bus.addListener((ServerTickEvent.Post e) -> {
             recentlyReleased.clear();
-            if (leases != null) leases.tick(++now, id -> e.getServer().getPlayerList().getPlayer(id) != null);
+            if (leases == null) return;
+            var players = e.getServer().getPlayerList();
+            leases.tick(++now, id -> players.getPlayer(id) != null, id -> {
+                var player = players.getPlayer(id);
+                if (player == null) return;
+                String message = maxHoldMessage() + "，已释放本次唤醒额度";
+                if (leases.remaining(id, now) > 0) message += "。" + cooling(player);
+                player.sendSystemMessage(wakeMessage(message));
+            });
         });
         bus.addListener((PlayerEvent.PlayerLoggedOutEvent e) -> {
             if (leases != null && e.getEntity() instanceof ServerPlayer player) leases.logout(player.getUUID(), now);
@@ -59,25 +70,78 @@ public final class LogisticsWake {
         bus.addListener((ServerStoppingEvent e) -> {
             if (leases != null) leases.stop();
             leases = null;
+            tickets = null;
             recentlyReleased.clear();
         });
     }
 
-    // The region ticket API takes a distance from FULL (33). Distance 1 means level 32.
-    record Tickets(MinecraftServer server) implements Leases.Tickets<Area> {
-        public void acquire(Area a) {
-            server.getLevel(a.dimension()).getChunkSource().addRegionTicket(TICKET, a.chunk(), 1, a.chunk());
+    private record Setting(String key, int min, int max, ModConfigSpec.IntValue value) {
+        static Setting define(ModConfigSpec.Builder builder, String key, int initial, int min, int max) {
+            return new Setting(key, min, max, builder.defineInRange(key, initial, min, max));
         }
-        public boolean ready(Area a) {
-            var level = server.getLevel(a.dimension());
-            return level != null && level.getChunkSource().isPositionTicking(a.chunk().toLong());
+        int get() { return value.get(); }
+    }
+
+    private record Settings(Setting cooldown, Setting hold, Setting limit, Setting range, ModConfigSpec spec) {
+        static Settings create() {
+            var builder = new ModConfigSpec.Builder();
+            var cooldown = Setting.define(builder, "cooldownSeconds", 60, 0, 86400);
+            var hold = Setting.define(builder, "maxHoldSeconds", 300, 1, 86400);
+            var limit = Setting.define(builder, "maxChunks", 16, 1, 1024);
+            var range = Setting.define(builder, "wakeChunkSide", 1, 1, 32);
+            return new Settings(cooldown, hold, limit, range, builder.build());
         }
-        public void release(Area a) {
-            var level = server.getLevel(a.dimension());
-            if (level != null) {
-                level.getChunkSource().removeRegionTicket(TICKET, a.chunk(), 1, a.chunk());
-                recentlyReleased.add(a);
+        List<Setting> entries() { return List.of(cooldown, hold, limit, range); }
+    }
+
+    private record WarehouseChunk(ResourceKey<Level> dimension, ChunkPos chunk) {}
+
+    static final class Tickets implements Leases.Tickets<Area> {
+        private final MinecraftServer server;
+        private final IntSupplier limit;
+        private final Map<WarehouseChunk, Integer> references = new HashMap<>();
+
+        Tickets(MinecraftServer server, IntSupplier limit) {
+            this.server = server;
+            this.limit = limit;
+        }
+
+        int count() { return references.size(); }
+        boolean holds(WarehouseChunk chunk) { return references.containsKey(chunk); }
+
+        @Override public boolean acquire(Area area) {
+            var level = server.getLevel(area.dimension());
+            if (level == null) return false;
+            var chunks = area.chunks().map(chunk -> new WarehouseChunk(area.dimension(), chunk)).toList();
+            long additional = chunks.stream().filter(chunk -> !holds(chunk)).count();
+            if (additional > 0 && count() + additional > limit.getAsInt()) return false;
+            for (WarehouseChunk chunk : chunks) {
+                // Distance 1 from FULL (33) gives each selected chunk a level-32 ticket.
+                if (references.merge(chunk, 1, Integer::sum) == 1)
+                    level.getChunkSource().addRegionTicket(TICKET, chunk.chunk(), 1, chunk.chunk());
             }
+            return true;
+        }
+
+        @Override public boolean ready(Area area) {
+            var level = server.getLevel(area.dimension());
+            return level != null && area.chunks().allMatch(chunk -> level.getChunkSource().isPositionTicking(chunk.toLong()));
+        }
+
+        @Override public void release(Area area) {
+            var level = server.getLevel(area.dimension());
+            area.chunks().forEach(pos -> {
+                var chunk = new WarehouseChunk(area.dimension(), pos);
+                int remaining = references.get(chunk) - 1;
+                if (remaining > 0) references.put(chunk, remaining);
+                else {
+                    references.remove(chunk);
+                    if (level != null) {
+                        level.getChunkSource().removeRegionTicket(TICKET, pos, 1, pos);
+                        recentlyReleased.add(chunk);
+                    }
+                }
+            });
         }
     }
 
@@ -95,7 +159,8 @@ public final class LogisticsWake {
             var level = player.server.getLevel(area.dimension());
             if (level == null) continue;
             // Our level-32 ticket alone cannot make this chunk entity ticking.
-            boolean wakeTicket = leases != null && (leases.holds(area) || recentlyReleased.contains(area));
+            var chunk = new WarehouseChunk(area.dimension(), area.chunk());
+            boolean wakeTicket = tickets != null && (tickets.holds(chunk) || recentlyReleased.contains(chunk));
             boolean idleDimension = ((WarehouseTickAccess) level).logisticswake$isDimensionIdle();
             if (wakeTicket && (idleDimension || !level.isPositionEntityTicking(link.pos()))) return false;
             if (idleDimension) continue;
@@ -109,7 +174,7 @@ public final class LogisticsWake {
     }
 
     public static boolean isWakingChunk(ResourceKey<Level> dimension, BlockPos position) {
-        return leases != null && leases.holds(new Area(dimension, new ChunkPos(position)));
+        return tickets != null && tickets.holds(new WarehouseChunk(dimension, new ChunkPos(position)));
     }
 
     private static ServerLevel warehouseLevel(ServerPlayer player, Area area) {
@@ -122,6 +187,10 @@ public final class LogisticsWake {
         return "取货冷却还剩 " + Math.ceilDiv(leases.remaining(player.getUUID(), now), 20L) + " 秒";
     }
 
+    private static String maxHoldMessage() {
+        return "已达到最长唤醒时间（" + settings.hold().get() + " 秒）";
+    }
+
     private static Component wakeMessage(String message) {
         return Component.literal("[物流唤醒] " + message);
     }
@@ -130,15 +199,18 @@ public final class LogisticsWake {
         if (usesNative(player, network)) return true;
         try {
             checkAccess(player, network);
+            if (leases.remaining(player.getUUID(), now) > 0) throw new Refusal(cooling(player));
             var links = links(network);
-            var area = singleArea(links);
+            var anchor = singleArea(links);
+            var held = leases.heldBy(player.getUUID());
+            var area = held != null && anchor.equals(held.withSide(1)) ? held : anchor.withSide(settings.range().get());
             var level = warehouseLevel(player, area);
             boolean needsFirstTick = ((WarehouseTickAccess) level).logisticswake$isDimensionIdle() && !leases.holds(area);
             switch (leases.open(player.getUUID(), area, now)) {
                 case READY -> {
                     if (needsFirstTick) throw new Refusal("正在唤醒仓库，请稍后再次右键");
                     try {
-                        inspectRoutes(level, links, network, null);
+                        inspectRoutes(level, area, links, network, null);
                     } catch (Refusal failure) {
                         leases.rejectLayout(player.getUUID(), area, now);
                         throw failure;
@@ -150,8 +222,10 @@ public final class LogisticsWake {
                 }
                 case LOADING -> throw new Refusal("正在唤醒仓库，请稍后再次右键");
                 case BUSY -> throw new Refusal("当前仓库尚未释放，请稍后再试");
-                case LIMIT -> throw new Refusal("已达到全服唤醒仓库上限");
+                case LIMIT -> throw new Refusal("无法唤醒 " + area.side() + "×" + area.side()
+                    + " 的仓库，所需区块将超出全服上限（" + tickets.count() + "/" + settings.limit().get() + "）");
                 case COOLDOWN -> throw new Refusal(cooling(player));
+                case MAX_HOLD -> throw new Refusal(maxHoldMessage());
             }
         } catch (Refusal failure) {
             player.displayClientMessage(wakeMessage(failure.getMessage()), true);
@@ -161,11 +235,14 @@ public final class LogisticsWake {
 
     private static Orders access(ServerPlayer player, UUID network, String address) {
         checkAccess(player, network);
+        if (leases.remaining(player.getUUID(), now) > 0) throw new Refusal(cooling(player));
+        if (leases.reachedMaxHold(player.getUUID(), now)) throw new Refusal(maxHoldMessage());
         var links = links(network);
-        var area = singleArea(links);
-        if (!area.equals(leases.active(player.getUUID(), now))) throw new Refusal("仓库已释放，请重新打开终端");
+        var anchor = singleArea(links);
+        var area = leases.active(player.getUUID(), now);
+        if (area == null || !anchor.equals(area.withSide(1))) throw new Refusal("仓库已释放，请重新打开终端");
         var level = warehouseLevel(player, area);
-        return new Orders(level, inspectRoutes(level, links, network, address));
+        return new Orders(level, inspectRoutes(level, area, links, network, address));
     }
 
     public static InventorySummary stock(ServerPlayer player, UUID network) {
@@ -198,19 +275,40 @@ public final class LogisticsWake {
         if (leases == null || leases.pending() == 0 || !(belt.getLevel() instanceof ServerLevel level)) return;
         var box = MiniPhantomItem.copyCargoPackage(carrier);
         if (!PackageItem.hasOrderData(box)) return;
-        var key = new Area(level.dimension(), new ChunkPos(belt.getBlockPos()));
-        leases.observe(key, PackageItem.getOrderId(box), new Leases.Part(PackageItem.getLinkIndex(box),
+        var chunk = new ChunkPos(belt.getBlockPos());
+        leases.observe(area -> area.dimension().equals(level.dimension()) && area.contains(chunk),
+            PackageItem.getOrderId(box), new Leases.Part(PackageItem.getLinkIndex(box),
             PackageItem.getIndex(box)), PackageItem.isFinal(box), launched, now);
     }
 
     private static void commands(RegisterCommandsEvent event) {
         var root = literal("logisticswake").requires(s -> s.hasPermission(2));
         root.then(literal("status").executes(ctx -> {
-            ctx.getSource().sendSuccess(() -> Component.literal("唤醒区块 " + leases.count() + "，玩家 " + leases.players()
+            ctx.getSource().sendSuccess(() -> Component.literal("唤醒区块 " + tickets.count() + "，玩家 " + leases.players()
                 + "，处理中订单 " + leases.pending() + "，输送中包裹 " + leases.onBelt()
                 + "，处理中订单已交接包裹 " + leases.transferred()), false);
             return 1;
         }));
+        var config = literal("config").executes(ctx -> {
+            for (Setting option : settings.entries()) {
+                ctx.getSource().sendSuccess(() -> wakeMessage(option.key() + " = " + option.get()), false);
+            }
+            return 1;
+        });
+        for (Setting option : settings.entries()) {
+            config.then(literal(option.key()).executes(ctx -> {
+                ctx.getSource().sendSuccess(() -> wakeMessage(option.key() + " = " + option.get()), false);
+                return 1;
+            }).then(argument("value", IntegerArgumentType.integer(option.min(), option.max())).executes(ctx -> {
+                int value = IntegerArgumentType.getInteger(ctx, "value");
+                option.value().set(value);
+                settings.spec().save();
+                String timing = option == settings.range() ? "，从下一次新唤醒开始使用" : "，已即时应用";
+                ctx.getSource().sendSuccess(() -> wakeMessage(option.key() + " = " + value + timing), true);
+                return 1;
+            })));
+        }
+        root.then(config);
         event.getDispatcher().register(root);
     }
 }

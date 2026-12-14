@@ -1,13 +1,15 @@
 package io.github.finkkk.logisticswake;
 
 import java.util.*;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 /** All timestamps are server ticks. A ticket is shared, deadlines are personal. */
 final class Leases<K> {
-    enum Result { READY, LOADING, BUSY, LIMIT, COOLDOWN }
+    enum Result { READY, LOADING, BUSY, LIMIT, COOLDOWN, MAX_HOLD }
     interface Tickets<K> {
-        void acquire(K key);
+        boolean acquire(K key);
         boolean ready(K key);
         void release(K key);
     }
@@ -16,26 +18,24 @@ final class Leases<K> {
     private final Map<UUID, Lease<K>> users = new HashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private final Map<Integer, Shipment> orders = new HashMap<>();
-    private final int capacity;
-    private final long maxAge, cooldown;
+    private final LongSupplier maxAge, cooldown;
 
-    Leases(Tickets<K> tickets, int capacity, long maxAge, long cooldown) {
+    Leases(Tickets<K> tickets, LongSupplier maxAge, LongSupplier cooldown) {
         this.tickets = tickets;
-        this.capacity = capacity;
         this.maxAge = maxAge;
         this.cooldown = cooldown;
     }
 
     private static final class Lease<K> {
         final K key;
-        final long deadline;
+        final long openedAt;
         long idleUntil;
         boolean ready, confirmed, leaving;
         final Set<Integer> pending = new HashSet<>();
 
-        Lease(K key, long deadline) {
+        Lease(K key, long openedAt) {
             this.key = key;
-            this.deadline = deadline;
+            this.openedAt = openedAt;
         }
     }
 
@@ -51,13 +51,11 @@ final class Leases<K> {
         if (remaining(id, now) > 0) return Result.COOLDOWN;
         Lease<K> lease = users.get(id);
         if (lease == null) {
-            if (!holds(key)) {
-                if (count() >= capacity) return Result.LIMIT;
-                tickets.acquire(key);
-            }
-            lease = new Lease<>(key, now + maxAge);
+            if (!holds(key) && !tickets.acquire(key)) return Result.LIMIT;
+            lease = new Lease<>(key, now);
             users.put(id, lease);
         }
+        if (reachedMaxHold(id, now)) return Result.MAX_HOLD;
         if (!key.equals(lease.key) || lease.leaving || expired(lease, now)) return Result.BUSY;
         return checkReady(lease, now) ? Result.READY : Result.LOADING;
     }
@@ -72,7 +70,18 @@ final class Leases<K> {
     }
 
     private boolean expired(Lease<K> lease, long now) {
-        return now >= lease.deadline || (lease.ready && lease.pending.isEmpty() && now >= lease.idleUntil);
+        return now - lease.openedAt >= maxAge.getAsLong()
+            || (lease.ready && lease.pending.isEmpty() && now >= lease.idleUntil);
+    }
+
+    boolean reachedMaxHold(UUID id, long now) {
+        Lease<K> lease = users.get(id);
+        return lease != null && now - lease.openedAt >= maxAge.getAsLong();
+    }
+
+    K heldBy(UUID id) {
+        Lease<K> lease = users.get(id);
+        return lease == null ? null : lease.key;
     }
 
     K active(UUID id, long now) {
@@ -81,7 +90,8 @@ final class Leases<K> {
     }
 
     long remaining(UUID id, long now) {
-        return Math.max(0, cooldowns.getOrDefault(id, 0L) - now);
+        Long releasedAt = cooldowns.get(id);
+        return releasedAt == null ? 0 : Math.max(0, cooldown.getAsLong() - (now - releasedAt));
     }
 
     boolean confirm(UUID id) {
@@ -96,13 +106,16 @@ final class Leases<K> {
         if (lease != null && lease.key.equals(key) && lease.pending.isEmpty()) release(id, now);
     }
 
-    void tick(long now, Predicate<UUID> online) {
-        cooldowns.values().removeIf(end -> end <= now);
+    void tick(long now, Predicate<UUID> online, Consumer<UUID> maxHoldReached) {
+        cooldowns.entrySet().removeIf(entry -> remaining(entry.getKey(), now) == 0);
         for (UUID id : List.copyOf(users.keySet())) {
             Lease<K> l = users.get(id);
             if (!online.test(id)) l.leaving = true;
-            if (expired(l, now) || (l.leaving && l.pending.isEmpty())) release(id, now);
-            else if (!l.ready) checkReady(l, now);
+            if (expired(l, now) || (l.leaving && l.pending.isEmpty())) {
+                boolean notify = !l.leaving && reachedMaxHold(id, now);
+                release(id, now);
+                if (notify) maxHoldReached.accept(id);
+            } else if (!l.ready) checkReady(l, now);
         }
     }
 
@@ -117,7 +130,7 @@ final class Leases<K> {
         Lease<K> lease = users.remove(id);
         lease.pending.forEach(orders::remove);
         if (!holds(lease.key)) tickets.release(lease.key);
-        if (lease.confirmed) cooldowns.put(id, now + cooldown);
+        if (lease.confirmed && cooldown.getAsLong() > 0) cooldowns.put(id, now);
     }
 
     void stop() {
@@ -153,11 +166,11 @@ final class Leases<K> {
     }
 
     // Packages can arrive out of order. A final fragment only closes its own link.
-    void observe(K key, int order, Part part, boolean last, boolean launched, long now) {
+    void observe(Predicate<K> positionMatches, int order, Part part, boolean last, boolean launched, long now) {
         Shipment s = orders.get(order);
         if (s == null || part.link < 0 || part.link >= s.links || part.index < 0 || part.index >= 100) return;
         Lease<K> lease = users.get(s.owner);
-        if (!lease.key.equals(key) || s.done.contains(part)) return;
+        if (!positionMatches.test(lease.key) || s.done.contains(part)) return;
         if (!launched) {
             s.belt.add(part);
             return;
