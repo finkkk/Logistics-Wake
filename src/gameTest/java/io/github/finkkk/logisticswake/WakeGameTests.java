@@ -15,11 +15,13 @@ import com.simibubi.create.content.logistics.packagerLink.PackagerLinkBlock;
 import com.simibubi.create.content.logistics.stockTicker.PackageOrderWithCrafts;
 import com.yision.phantom.block.phantomport.PhantomPortBlock;
 import net.minecraft.core.*;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.*;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BarrelBlockEntity;
 import net.minecraft.world.level.block.state.properties.AttachFace;
 import java.util.List;
+import java.util.ArrayList;
 import net.minecraft.gametest.framework.*;
 import net.minecraft.server.level.*;
 import net.minecraft.world.level.ChunkPos;
@@ -45,6 +47,7 @@ public final class WakeGameTests {
         test.assertTrue(!level.hasChunkAt(link) && !level.hasChunkAt(second.pos()), "unexpectedly loaded warehouse");
         Create.LOGISTICS.linkRemoved(network, second);
         test.assertTrue(!LogisticsWake.open(player, network), "unloaded warehouse should wait for its ticket");
+        test.assertTrue(connection.messages().contains("[物流唤醒] 正在唤醒仓库，请稍后再次右键"), "missing wake start message");
         test.startSequence().thenWaitUntil(() -> test.assertTrue(level.getChunkSource().isPositionTicking(pos.toLong()),
             "automatic warehouse ticket did not start block ticking")).thenExecute(() -> {
             try {
@@ -77,6 +80,7 @@ public final class WakeGameTests {
                 test.assertTrue(route.input().equals(machine.east()) && route.end().equals(start.west(2)), "wrong route");
                 test.assertTrue(!LogisticsWake.usesNative(player, network), "wake ticket bypassed wake validation");
                 test.assertTrue(LogisticsWake.open(player, network), "automatic warehouse failed to open");
+                test.assertTrue(connection.messages().contains("[物流唤醒] 仓库已唤醒，可以取货了"), "missing wake confirmation");
                 test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 40, "wrong stock");
                 var address = "@" + player.getGameProfile().getName();
                 var request = PackageOrderWithCrafts.simple(List.of(new BigItemStack(iron, 40)));
@@ -99,6 +103,8 @@ public final class WakeGameTests {
                 controller.beltLength = 3;
                 test.assertTrue(!LogisticsWake.order(player, network, request, "@offline"), "offline recipient");
                 test.assertTrue(LogisticsWake.order(player, network, request, address), "server rejected a complete order");
+                test.assertTrue(connection.messages().contains("[物流唤醒] 已从临时唤醒的仓库提交取货订单"),
+                    "wake order was not identified in chat");
                 test.assertTrue(barrel.getItem(0).isEmpty() && PackageItem.hasOrderData(packager.heldBox)
                     && PackageItem.isFinal(packager.heldBox), "Create did not pack the order");
                 // Exercise the native launch boundary without simulating port animation or travel time.
@@ -133,6 +139,8 @@ public final class WakeGameTests {
                 Create.LOGISTICS.linkAdded(network, two, login.player().getUUID());
                 test.assertTrue(LogisticsWake.usesNative(login.player(), network), "loaded channel did not use native logistics");
                 test.assertTrue(LogisticsWake.open(login.player(), network), "loaded multi-warehouse channel was blocked");
+                test.assertTrue(login.messages().stream().noneMatch(message -> message.startsWith("[物流唤醒]")),
+                    "native open got a wake notice");
                 Create.LOGISTICS.linkAdded(network, unloaded, login.player().getUUID());
                 test.assertTrue(LogisticsWake.usesNative(login.player(), network), "unloaded secondary warehouse blocked native logistics");
             } finally {
@@ -145,18 +153,25 @@ public final class WakeGameTests {
         }).thenSucceed();
     }
 
-    private record TestPlayer(ServerPlayer player, io.netty.channel.embedded.EmbeddedChannel channel) implements AutoCloseable {
+    private record TestPlayer(ServerPlayer player, io.netty.channel.embedded.EmbeddedChannel channel, List<String> messages)
+            implements AutoCloseable {
         static TestPlayer connect(ServerLevel level) {
             var server = level.getServer();
             var id = java.util.UUID.randomUUID();
             var profile = new com.mojang.authlib.GameProfile(id, "Wake" + id.toString().substring(0, 8));
             var cookie = net.minecraft.server.network.CommonListenerCookie.createInitial(profile, false);
-            var player = new ServerPlayer(server, level, profile, cookie.clientInformation());
+            var messages = new ArrayList<String>();
+            var player = new ServerPlayer(server, level, profile, cookie.clientInformation()) {
+                @Override public void sendSystemMessage(Component message, boolean overlay) {
+                    messages.add(message.getString());
+                    super.sendSystemMessage(message, overlay);
+                }
+            };
             var connection = new net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND);
             var channel = new io.netty.channel.embedded.EmbeddedChannel(connection);
             net.neoforged.neoforge.network.registration.NetworkRegistry.configureMockConnection(connection);
             server.getPlayerList().placeNewPlayer(connection, player, cookie);
-            return new TestPlayer(player, channel);
+            return new TestPlayer(player, channel, messages);
         }
 
         @Override public void close() {

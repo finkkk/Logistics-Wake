@@ -109,6 +109,10 @@ public final class LogisticsWake {
         return "取货冷却还剩 " + Math.ceilDiv(leases.remaining(player.getUUID(), now), 20L) + " 秒";
     }
 
+    private static Component wakeMessage(String message) {
+        return Component.literal("[物流唤醒] " + message);
+    }
+
     public static boolean open(ServerPlayer player, UUID network) {
         if (usesNative(player, network)) return true;
         try {
@@ -125,7 +129,7 @@ public final class LogisticsWake {
                         throw failure;
                     }
                     if (leases.confirm(player.getUUID())) {
-                        player.sendSystemMessage(Component.literal("仓库已唤醒，可以取货了"));
+                        player.sendSystemMessage(wakeMessage("仓库已唤醒，可以取货了"));
                     }
                     return true;
                 }
@@ -135,7 +139,7 @@ public final class LogisticsWake {
                 case COOLDOWN -> throw new Refusal(cooling(player));
             }
         } catch (Refusal failure) {
-            player.displayClientMessage(Component.literal(failure.getMessage()), true);
+            player.displayClientMessage(wakeMessage(failure.getMessage()), true);
         }
         return false;
     }
@@ -153,7 +157,7 @@ public final class LogisticsWake {
         try {
             return access(player, network).stock;
         } catch (Refusal failure) {
-            player.displayClientMessage(Component.literal(failure.getMessage()), true);
+            player.displayClientMessage(wakeMessage(failure.getMessage()), true);
             return new InventorySummary();
         }
     }
@@ -167,9 +171,10 @@ public final class LogisticsWake {
             do { id = ThreadLocalRandom.current().nextInt(Integer.MAX_VALUE); } while (leases.known(id));
             leases.begin(player.getUUID(), id, local.machines());
             local.send(id, address, order);
+            player.sendSystemMessage(wakeMessage("已从临时唤醒的仓库提交取货订单"));
             return true;
         } catch (Refusal failure) {
-            player.sendSystemMessage(Component.literal(failure.getMessage()));
+            player.sendSystemMessage(wakeMessage(failure.getMessage()));
             return false;
         }
     }
