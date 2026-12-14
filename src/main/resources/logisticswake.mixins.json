@@ -3,6 +3,6 @@
   "minVersion": "0.8",
   "package": "io.github.finkkk.logisticswake.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["TickerMixin", "PortableStockMixin", "LaunchMixin"],
+  "mixins": ["TickerMixin", "PortableStockMixin", "LaunchMixin", "ServerLevelMixin", "LevelMixin"],
   "injectors": { "defaultRequire": 1 }
 }

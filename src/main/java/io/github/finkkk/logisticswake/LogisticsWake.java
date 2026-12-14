@@ -6,12 +6,15 @@ import com.simibubi.create.content.logistics.box.PackageItem;
 import com.simibubi.create.content.logistics.packager.InventorySummary;
 import com.simibubi.create.content.logistics.stockTicker.PackageOrderWithCrafts;
 import com.yision.phantom.item.miniphantom.MiniPhantomItem;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.*;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
@@ -86,17 +89,27 @@ public final class LogisticsWake {
 
     public static boolean usesNative(ServerPlayer player, UUID network) {
         var links = links(network);
-        boolean available = links.isEmpty();
+        boolean available = false;
         for (GlobalPos link : links) {
             var area = Area.at(link);
             var level = player.server.getLevel(area.dimension());
             if (level == null) continue;
             // Our level-32 ticket alone cannot make this chunk entity ticking.
             boolean wakeTicket = leases != null && (leases.holds(area) || recentlyReleased.contains(area));
-            if (wakeTicket && !level.isPositionEntityTicking(link.pos())) return false;
+            boolean idleDimension = ((WarehouseTickAccess) level).logisticswake$isDimensionIdle();
+            if (wakeTicket && (idleDimension || !level.isPositionEntityTicking(link.pos()))) return false;
+            if (idleDimension) continue;
             if (level.getChunkSource().isPositionTicking(area.chunk().toLong())) available = true;
         }
         return available;
+    }
+
+    public static boolean hasWakingChunks(ResourceKey<Level> dimension) {
+        return leases != null && leases.holdsMatching(area -> area.dimension().equals(dimension));
+    }
+
+    public static boolean isWakingChunk(ResourceKey<Level> dimension, BlockPos position) {
+        return leases != null && leases.holds(new Area(dimension, new ChunkPos(position)));
     }
 
     private static ServerLevel warehouseLevel(ServerPlayer player, Area area) {
@@ -120,10 +133,12 @@ public final class LogisticsWake {
             var links = links(network);
             var area = singleArea(links);
             var level = warehouseLevel(player, area);
+            boolean needsFirstTick = ((WarehouseTickAccess) level).logisticswake$isDimensionIdle() && !leases.holds(area);
             switch (leases.open(player.getUUID(), area, now)) {
                 case READY -> {
+                    if (needsFirstTick) throw new Refusal("正在唤醒仓库，请稍后再次右键");
                     try {
-                        inspectRoutes(level, links, network);
+                        inspectRoutes(level, links, network, null);
                     } catch (Refusal failure) {
                         leases.rejectLayout(player.getUUID(), area, now);
                         throw failure;
@@ -144,18 +159,18 @@ public final class LogisticsWake {
         return false;
     }
 
-    private static Orders access(ServerPlayer player, UUID network) {
+    private static Orders access(ServerPlayer player, UUID network, String address) {
         checkAccess(player, network);
         var links = links(network);
         var area = singleArea(links);
         if (!area.equals(leases.active(player.getUUID(), now))) throw new Refusal("仓库已释放，请重新打开终端");
         var level = warehouseLevel(player, area);
-        return new Orders(level, inspectRoutes(level, links, network));
+        return new Orders(level, inspectRoutes(level, links, network, address));
     }
 
     public static InventorySummary stock(ServerPlayer player, UUID network) {
         try {
-            return access(player, network).stock;
+            return access(player, network, null).stock;
         } catch (Refusal failure) {
             player.displayClientMessage(wakeMessage(failure.getMessage()), true);
             return new InventorySummary();
@@ -164,7 +179,7 @@ public final class LogisticsWake {
 
     public static boolean order(ServerPlayer player, UUID network, PackageOrderWithCrafts order, String address) {
         try {
-            Orders local = access(player, network);
+            Orders local = access(player, network, address);
             Orders.recipient(player.server.getLevel(leases.active(player.getUUID(), now).dimension()), address);
             local.prepare(order);
             int id;

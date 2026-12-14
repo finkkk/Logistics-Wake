@@ -40,7 +40,11 @@ final class Leases<K> {
     }
 
     boolean holds(K key) {
-        return users.values().stream().anyMatch(l -> l.key.equals(key));
+        return holdsMatching(key::equals);
+    }
+
+    boolean holdsMatching(Predicate<K> predicate) {
+        return users.values().stream().anyMatch(l -> predicate.test(l.key));
     }
 
     Result open(UUID id, K key, long now) {
