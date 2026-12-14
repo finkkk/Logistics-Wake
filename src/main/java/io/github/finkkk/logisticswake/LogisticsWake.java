@@ -6,14 +6,12 @@ import com.simibubi.create.content.logistics.box.PackageItem;
 import com.simibubi.create.content.logistics.packager.InventorySummary;
 import com.simibubi.create.content.logistics.stockTicker.PackageOrderWithCrafts;
 import com.yision.phantom.item.miniphantom.MiniPhantomItem;
-import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.*;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.level.saveddata.SavedData;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
@@ -25,13 +23,14 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
 import static io.github.finkkk.logisticswake.Warehouse.*;
-import static net.minecraft.commands.Commands.*;
+import static net.minecraft.commands.Commands.literal;
 
 @Mod("logisticswake")
 public final class LogisticsWake {
     private static final TicketType<ChunkPos> TICKET = TicketType.create("logisticswake", Comparator.comparingLong(ChunkPos::toLong));
+    // Ticket level changes can remain queued until the next chunk tick.
+    private static final Set<Area> recentlyReleased = new HashSet<>();
     private static Leases<Area> leases;
-    private static Warehouse warehouse;
     private static long now;
 
     public LogisticsWake(ModContainer container) {
@@ -44,12 +43,11 @@ public final class LogisticsWake {
         bus.addListener((RegisterCommandsEvent e) -> commands(e));
         bus.addListener((ServerStartedEvent e) -> {
             MinecraftServer server = e.getServer();
-            warehouse = server.overworld().getDataStorage().computeIfAbsent(
-                new SavedData.Factory<>(Warehouse::new, Warehouse::load), "logisticswake");
             now = 0;
             leases = new Leases<>(new Tickets(server), limit.get(), hold.get() * 20L, cooldown.get() * 20L);
         });
         bus.addListener((ServerTickEvent.Post e) -> {
+            recentlyReleased.clear();
             if (leases != null) leases.tick(++now, id -> e.getServer().getPlayerList().getPlayer(id) != null);
         });
         bus.addListener((PlayerEvent.PlayerLoggedOutEvent e) -> {
@@ -58,7 +56,7 @@ public final class LogisticsWake {
         bus.addListener((ServerStoppingEvent e) -> {
             if (leases != null) leases.stop();
             leases = null;
-            warehouse = null;
+            recentlyReleased.clear();
         });
     }
 
@@ -73,18 +71,38 @@ public final class LogisticsWake {
         }
         public void release(Area a) {
             var level = server.getLevel(a.dimension());
-            if (level != null) level.getChunkSource().removeRegionTicket(TICKET, a.chunk(), 1, a.chunk());
+            if (level != null) {
+                level.getChunkSource().removeRegionTicket(TICKET, a.chunk(), 1, a.chunk());
+                recentlyReleased.add(a);
+            }
         }
     }
 
-    private static List<Route> resolve(ServerPlayer player, UUID network) {
+    private static void checkAccess(ServerPlayer player, UUID network) {
         if (leases == null || network == null || player.isSpectator() || !player.isAlive()
             || player.server.getPlayerList().getPlayer(player.getUUID()) != player
             || !Create.LOGISTICS.mayInteract(network, player)) throw new Refusal("当前无法使用该物流网络");
-        if (leases.remaining(player.getUUID(), now) > 0) throw new Refusal(cooling(player));
-        var routes = warehouse.selected(network);
-        if (player.server.getLevel(routes.getFirst().area().dimension()) == null) throw new Refusal("仓库所在维度不可用");
-        return routes;
+    }
+
+    public static boolean usesNative(ServerPlayer player, UUID network) {
+        var links = links(network);
+        boolean available = links.isEmpty();
+        for (GlobalPos link : links) {
+            var area = Area.at(link);
+            var level = player.server.getLevel(area.dimension());
+            if (level == null) continue;
+            // Our level-32 ticket alone cannot make this chunk entity ticking.
+            boolean wakeTicket = leases != null && (leases.holds(area) || recentlyReleased.contains(area));
+            if (wakeTicket && !level.isPositionEntityTicking(link.pos())) return false;
+            if (level.getChunkSource().isPositionTicking(area.chunk().toLong())) available = true;
+        }
+        return available;
+    }
+
+    private static ServerLevel warehouseLevel(ServerPlayer player, Area area) {
+        var level = player.server.getLevel(area.dimension());
+        if (level == null) throw new Refusal("仓库所在维度不可用");
+        return level;
     }
 
     private static String cooling(ServerPlayer player) {
@@ -92,10 +110,23 @@ public final class LogisticsWake {
     }
 
     public static boolean open(ServerPlayer player, UUID network) {
+        if (usesNative(player, network)) return true;
         try {
-            var area = resolve(player, network).getFirst().area();
+            checkAccess(player, network);
+            var links = links(network);
+            var area = singleArea(links);
+            var level = warehouseLevel(player, area);
             switch (leases.open(player.getUUID(), area, now)) {
-                case READY -> { return true; }
+                case READY -> {
+                    try {
+                        inspectRoutes(level, links, network);
+                    } catch (Refusal failure) {
+                        leases.rejectLayout(player.getUUID(), area, now);
+                        throw failure;
+                    }
+                    leases.confirm(player.getUUID());
+                    return true;
+                }
                 case LOADING -> throw new Refusal("正在唤醒仓库，请稍后再次右键");
                 case BUSY -> throw new Refusal("当前仓库尚未释放，请稍后再试");
                 case LIMIT -> throw new Refusal("已达到全服唤醒仓库上限");
@@ -108,10 +139,12 @@ public final class LogisticsWake {
     }
 
     private static Orders access(ServerPlayer player, UUID network) {
-        var routes = resolve(player, network);
-        var area = routes.getFirst().area();
+        checkAccess(player, network);
+        var links = links(network);
+        var area = singleArea(links);
         if (!area.equals(leases.active(player.getUUID(), now))) throw new Refusal("仓库已释放，请重新打开终端");
-        return new Orders(player.server.getLevel(area.dimension()), routes);
+        var level = warehouseLevel(player, area);
+        return new Orders(level, inspectRoutes(level, links, network));
     }
 
     public static InventorySummary stock(ServerPlayer player, UUID network) {
@@ -156,38 +189,6 @@ public final class LogisticsWake {
                 + "，处理中订单已交接包裹 " + leases.transferred()), false);
             return 1;
         }));
-        for (String op : List.of("register", "primary", "remove")) {
-            root.then(literal(op).then(argument("link", BlockPosArgument.blockPos()).executes(ctx -> {
-                var source = ctx.getSource();
-                var level = source.getLevel();
-                var pos = BlockPosArgument.getBlockPos(ctx, "link");
-                var location = GlobalPos.of(level.dimension(), pos);
-                try {
-                    String result = switch (op) {
-                        case "register" -> {
-                            if (!level.hasChunkAt(pos)) throw new Refusal("请到仓库附近登记");
-                            Route r = inspect(level, pos);
-                            warehouse.register(r);
-                            yield "已登记区块 " + r.area().chunk() + "，取货接口 " + r.input().toShortString()
-                                + "，起飞端 " + r.end().toShortString();
-                        }
-                        case "primary" -> {
-                            warehouse.select(location);
-                            yield "已指定主仓";
-                        }
-                        default -> {
-                            if (!warehouse.remove(location)) throw new Refusal("该链接未登记");
-                            yield "已移除登记";
-                        }
-                    };
-                    source.sendSuccess(() -> Component.literal(result), true);
-                    return 1;
-                } catch (Refusal failure) {
-                    source.sendFailure(Component.literal(failure.getMessage()));
-                    return 0;
-                }
-            })));
-        }
         event.getDispatcher().register(root);
     }
 }

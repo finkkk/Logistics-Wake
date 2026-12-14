@@ -11,16 +11,14 @@ import com.simibubi.create.content.logistics.packagerLink.*;
 import com.yision.phantom.block.phantomport.*;
 import com.yision.phantom.logistics.courier.AirCourierLaunchRules;
 import net.minecraft.core.*;
-import net.minecraft.core.registries.Registries;
-import net.minecraft.nbt.*;
-import net.minecraft.resources.*;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.*;
-import net.minecraft.world.level.saveddata.SavedData;
 import java.util.*;
 
-final class Warehouse extends SavedData {
+final class Warehouse {
     static final String OUTSIDE = "起飞点或发货线路超出仓库区块，本次取货已取消";
+    static final String MULTIPLE = "此频道绑定了多个仓库，无法临时加载，本次取货已取消";
     static final String INVALID = "仓库布局或动力已变化，请检查打包机、幻翼港口和起飞传送带";
     record Area(ResourceKey<Level> dimension, ChunkPos chunk) {
         static Area at(GlobalPos pos) { return new Area(pos.dimension(), new ChunkPos(pos.pos())); }
@@ -29,49 +27,31 @@ final class Warehouse extends SavedData {
             return pos;
         }
     }
-    record Route(UUID network, GlobalPos link, BlockPos packager, BlockPos input, BlockPos port, BlockPos end) {
-        Area area() { return new Area(link.dimension(), new ChunkPos(input)); }
-    }
+    record Route(UUID network, GlobalPos link, BlockPos input, BlockPos end) {}
     static final class Refusal extends RuntimeException {
         Refusal(String reason) { super(reason); }
     }
 
-    private final Map<GlobalPos, Route> routes = new HashMap<>();
-    private final Map<UUID, GlobalPos> primary = new HashMap<>();
-
-    void register(Route r) {
-        remove(r.link);
-        routes.put(r.link, r);
-        setDirty();
-    }
-
-    boolean remove(GlobalPos link) {
-        if (routes.remove(link) == null) return false;
-        primary.values().removeIf(link::equals);
-        setDirty();
-        return true;
-    }
-
-    void select(GlobalPos link) {
-        Route r = routes.get(link);
-        if (r == null) throw new Refusal("请先登记该物流链接");
-        primary.put(r.network, link);
-        setDirty();
-    }
-
-    List<Route> selected(UUID network) {
+    static Set<GlobalPos> links(UUID network) {
         var data = Create.LOGISTICS.logisticsNetworks.get(network);
-        if (data == null) throw new Refusal("找不到物流网络");
-        List<Route> valid = data.totalLinks.stream().map(routes::get)
-            .filter(r -> r != null && r.network.equals(network)).toList();
-        if (valid.isEmpty()) throw new Refusal("此频道没有已登记的仓库，请联系服主");
-        Set<Area> areas = new HashSet<>();
-        valid.forEach(r -> areas.add(r.area()));
-        if (areas.size() == 1) return valid;
-        GlobalPos main = primary.get(network);
-        if (main == null || valid.stream().noneMatch(r -> r.link.equals(main)))
-            throw new Refusal("此频道有多个仓库，请服主指定主仓");
-        return valid.stream().filter(r -> r.area().equals(Area.at(main))).toList();
+        return data == null ? Set.of() : data.totalLinks;
+    }
+
+    static Area singleArea(Set<GlobalPos> links) {
+        if (links.isEmpty()) throw new Refusal("此频道没有供货物流链接");
+        Area area = Area.at(links.iterator().next());
+        if (links.stream().anyMatch(pos -> !Area.at(pos).equals(area))) throw new Refusal(MULTIPLE);
+        return area;
+    }
+
+    static List<Route> inspectRoutes(ServerLevel level, Set<GlobalPos> links, UUID network) {
+        var routes = new ArrayList<Route>(links.size());
+        for (GlobalPos link : links) {
+            Route route = inspect(level, link.pos());
+            if (!route.network().equals(network)) throw new Refusal(INVALID);
+            routes.add(route);
+        }
+        return routes;
     }
 
     static Route inspect(ServerLevel level, BlockPos pos) {
@@ -126,38 +106,6 @@ final class Warehouse extends SavedData {
         var insertion = BlockEntityBehaviour.get(level, outlet.below(), DirectBeltInputBehaviour.TYPE);
         if (insertion == null || !insertion.canInsertFromSide(facing)
             || !AirCourierLaunchRules.canLaunchFrom(belt, entry.index, forward)) throw new Refusal(INVALID);
-        return new Route(link.behaviour.freqId, location, machine, input, port, end);
-    }
-
-    @Override public CompoundTag save(CompoundTag tag, HolderLookup.Provider registries) {
-        ListTag list = new ListTag();
-        for (Route r : routes.values()) {
-            CompoundTag n = new CompoundTag();
-            n.putUUID("Network", r.network);
-            n.putString("Dimension", r.link.dimension().location().toString());
-            n.putLong("Link", r.link.pos().asLong());
-            n.putLong("Packager", r.packager.asLong());
-            n.putLong("Input", r.input.asLong());
-            n.putLong("Port", r.port.asLong());
-            n.putLong("End", r.end.asLong());
-            n.putBoolean("Primary", r.link.equals(primary.get(r.network)));
-            list.add(n);
-        }
-        tag.put("Routes", list);
-        return tag;
-    }
-
-    static Warehouse load(CompoundTag tag, HolderLookup.Provider registries) {
-        Warehouse data = new Warehouse();
-        for (Tag item : tag.getList("Routes", Tag.TAG_COMPOUND)) {
-            CompoundTag n = (CompoundTag) item;
-            var dim = ResourceKey.create(Registries.DIMENSION, ResourceLocation.parse(n.getString("Dimension")));
-            var link = GlobalPos.of(dim, BlockPos.of(n.getLong("Link")));
-            Route r = new Route(n.getUUID("Network"), link, BlockPos.of(n.getLong("Packager")),
-                BlockPos.of(n.getLong("Input")), BlockPos.of(n.getLong("Port")), BlockPos.of(n.getLong("End")));
-            data.routes.put(link, r);
-            if (n.getBoolean("Primary")) data.primary.put(r.network, link);
-        }
-        return data;
+        return new Route(link.behaviour.freqId, location, input, end);
     }
 }

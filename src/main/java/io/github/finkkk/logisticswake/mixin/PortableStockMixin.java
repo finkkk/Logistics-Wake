@@ -23,18 +23,26 @@ abstract class PortableStockMixin extends StockTickerBlockEntity {
     @Override public InventorySummary getRecentSummary() {
         if (!(player instanceof ServerPlayer serverPlayer)) return super.getRecentSummary();
         if (behaviour == null) return new InventorySummary();
+        if (LogisticsWake.usesNative(serverPlayer, behaviour.freqId)) return super.getRecentSummary();
         var stock = LogisticsWake.stock(serverPlayer, behaviour.freqId);
         activeLinks = stock.contributingLinks;
         return stock;
     }
 
     @Override public InventorySummary getAccurateSummary() {
+        if (!(player instanceof ServerPlayer serverPlayer)) return super.getAccurateSummary();
+        if (behaviour == null) return new InventorySummary();
+        if (LogisticsWake.usesNative(serverPlayer, behaviour.freqId)) return super.getAccurateSummary();
         return getRecentSummary();
     }
 
     @Override public boolean broadcastPackageRequest(RequestType type, PackageOrderWithCrafts order,
                                                       IdentifiedInventory ignored, String address) {
-        if (!(player instanceof ServerPlayer serverPlayer) || behaviour == null || order.isEmpty()) return false;
+        if (!(player instanceof ServerPlayer serverPlayer)) return super.broadcastPackageRequest(type, order, ignored, address);
+        if (behaviour == null) return false;
+        if (LogisticsWake.usesNative(serverPlayer, behaviour.freqId))
+            return super.broadcastPackageRequest(type, order, ignored, address);
+        if (order.isEmpty()) return false;
         boolean sent = LogisticsWake.order(serverPlayer, behaviour.freqId, order, address);
         if (sent) previouslyUsedAddress = address;
         return sent;

@@ -22,7 +22,6 @@ final class Orders {
     Orders(ServerLevel level, List<Route> routes) {
         List<PackagerLinkBlockEntity> links = new ArrayList<>();
         for (Route route : routes) {
-            if (!route.equals(inspect(level, route.link().pos()))) throw new Refusal(INVALID);
             links.add((PackagerLinkBlockEntity) level.getBlockEntity(route.link().pos()));
         }
         links.sort(Comparator.comparingInt(l -> l.behaviour.redstonePower));

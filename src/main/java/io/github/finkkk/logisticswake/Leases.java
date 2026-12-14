@@ -30,7 +30,7 @@ final class Leases<K> {
         final K key;
         final long deadline;
         long idleUntil;
-        boolean ready, leaving;
+        boolean ready, confirmed, leaving;
         final Set<Integer> pending = new HashSet<>();
 
         Lease(K key, long deadline) {
@@ -39,7 +39,7 @@ final class Leases<K> {
         }
     }
 
-    private boolean inUse(K key) {
+    boolean holds(K key) {
         return users.values().stream().anyMatch(l -> l.key.equals(key));
     }
 
@@ -47,7 +47,7 @@ final class Leases<K> {
         if (remaining(id, now) > 0) return Result.COOLDOWN;
         Lease<K> lease = users.get(id);
         if (lease == null) {
-            if (!inUse(key)) {
+            if (!holds(key)) {
                 if (count() >= capacity) return Result.LIMIT;
                 tickets.acquire(key);
             }
@@ -80,6 +80,15 @@ final class Leases<K> {
         return Math.max(0, cooldowns.getOrDefault(id, 0L) - now);
     }
 
+    void confirm(UUID id) {
+        users.get(id).confirmed = true;
+    }
+
+    void rejectLayout(UUID id, K key, long now) {
+        Lease<K> lease = users.get(id);
+        if (lease != null && lease.key.equals(key) && lease.pending.isEmpty()) release(id, now);
+    }
+
     void tick(long now, Predicate<UUID> online) {
         cooldowns.values().removeIf(end -> end <= now);
         for (UUID id : List.copyOf(users.keySet())) {
@@ -100,8 +109,8 @@ final class Leases<K> {
     private void release(UUID id, long now) {
         Lease<K> lease = users.remove(id);
         lease.pending.forEach(orders::remove);
-        if (!inUse(lease.key)) tickets.release(lease.key);
-        cooldowns.put(id, now + cooldown);
+        if (!holds(lease.key)) tickets.release(lease.key);
+        if (lease.confirmed) cooldowns.put(id, now + cooldown);
     }
 
     void stop() {

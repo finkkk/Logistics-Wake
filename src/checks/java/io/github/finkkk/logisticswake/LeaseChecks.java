@@ -26,6 +26,7 @@ public class LeaseChecks {
         l.tick(20, id -> true);
         check(l.open(a, "A", 500) == READY);
         check(l.open(b, "A", 510) == READY);
+        l.confirm(a);
         check(l.count() == 1 && l.players() == 2);
         l.tick(620, id -> true);
         check(l.players() == 1 && l.remaining(a, 620) == 1200);
@@ -33,6 +34,7 @@ public class LeaseChecks {
         check(tickets.held.isEmpty());
         check(l.open(a, "B", 1819) == COOLDOWN);
         check(l.open(a, "B", 1820) == READY);
+        l.confirm(a);
         l.begin(a, 11, 2);
         var first = new Leases.Part(0, 0);
         var last = new Leases.Part(0, 1);
@@ -57,6 +59,7 @@ public class LeaseChecks {
         l.tick(3901, id -> true);
         check(l.count() == 0 && l.remaining(a, 3901) == 1200);
         check(l.open(b, "A", 4000) == READY);
+        l.confirm(b);
         l.begin(b, 14, 1);
         l.logout(b, 4100);
         check(l.active(b, 4100) == null && l.count() == 1);
@@ -66,6 +69,9 @@ public class LeaseChecks {
         l.begin(a, 15, 1);
         l.tick(12000, id -> false);
         check(l.count() == 0 && l.pending() == 0 && tickets.held.isEmpty());
+        check(l.open(a, "A", 12001) == READY);
+        l.rejectLayout(a, "A", 12001);
+        check(l.count() == 0 && l.remaining(a, 12001) == 0 && tickets.held.isEmpty());
         System.out.println("Lease checks passed");
     }
 }
