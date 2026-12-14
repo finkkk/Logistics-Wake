@@ -124,7 +124,9 @@ public final class LogisticsWake {
                         leases.rejectLayout(player.getUUID(), area, now);
                         throw failure;
                     }
-                    leases.confirm(player.getUUID());
+                    if (leases.confirm(player.getUUID())) {
+                        player.sendSystemMessage(Component.literal("仓库已唤醒，可以取货了"));
+                    }
                     return true;
                 }
                 case LOADING -> throw new Refusal("正在唤醒仓库，请稍后再次右键");

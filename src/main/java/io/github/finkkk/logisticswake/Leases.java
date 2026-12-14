@@ -80,8 +80,11 @@ final class Leases<K> {
         return Math.max(0, cooldowns.getOrDefault(id, 0L) - now);
     }
 
-    void confirm(UUID id) {
-        users.get(id).confirmed = true;
+    boolean confirm(UUID id) {
+        Lease<K> lease = users.get(id);
+        if (lease.confirmed) return false;
+        lease.confirmed = true;
+        return true;
     }
 
     void rejectLayout(UUID id, K key, long now) {

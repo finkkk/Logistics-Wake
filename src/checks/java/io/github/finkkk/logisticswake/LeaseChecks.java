@@ -26,7 +26,8 @@ public class LeaseChecks {
         l.tick(20, id -> true);
         check(l.open(a, "A", 500) == READY);
         check(l.open(b, "A", 510) == READY);
-        l.confirm(a);
+        check(l.confirm(a));
+        check(!l.confirm(a));
         check(l.count() == 1 && l.players() == 2);
         l.tick(620, id -> true);
         check(l.players() == 1 && l.remaining(a, 620) == 1200);
@@ -34,7 +35,7 @@ public class LeaseChecks {
         check(tickets.held.isEmpty());
         check(l.open(a, "B", 1819) == COOLDOWN);
         check(l.open(a, "B", 1820) == READY);
-        l.confirm(a);
+        check(l.confirm(a));
         l.begin(a, 11, 2);
         var first = new Leases.Part(0, 0);
         var last = new Leases.Part(0, 1);
