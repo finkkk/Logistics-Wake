@@ -2,7 +2,6 @@ package io.github.finkkk.logisticswake.mixin;
 
 import io.github.finkkk.logisticswake.LogisticsWake;
 import io.github.finkkk.logisticswake.WarehouseTickAccess;
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.resources.ResourceKey;
@@ -36,8 +35,8 @@ abstract class ServerLevelMixin extends Level implements WarehouseTickAccess {
         return emptyTime >= 300;
     }
 
-    @Override public boolean logisticswake$allowsBlockTick(BlockPos position) {
-        return !logisticswake$tickingWarehouses || LogisticsWake.isWakingChunk(dimension(), position);
+    @Override public boolean logisticswake$onlyWarehouseTicks() {
+        return logisticswake$tickingWarehouses;
     }
 
     @Inject(method = "tick", at = @At(value = "INVOKE",

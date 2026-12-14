@@ -1,6 +1,7 @@
 package io.github.finkkk.logisticswake;
 
 import com.simibubi.create.Create;
+import com.simibubi.create.api.packager.InventoryIdentifier;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import com.simibubi.create.content.kinetics.belt.*;
 import com.simibubi.create.content.kinetics.belt.behaviour.DirectBeltInputBehaviour;
@@ -11,6 +12,8 @@ import com.simibubi.create.content.logistics.packagePort.frogport.FrogportBlockE
 import com.simibubi.create.foundation.blockEntity.behaviour.BlockEntityBehaviour;
 import com.simibubi.create.content.logistics.funnel.*;
 import com.simibubi.create.content.logistics.packager.PackagerBlockEntity;
+import com.simibubi.create.content.logistics.packager.IdentifiedInventory;
+import com.simibubi.create.content.logistics.packager.PackagerItemHandler;
 import com.simibubi.create.content.logistics.packagerLink.*;
 import com.yision.phantom.block.phantomport.*;
 import com.yision.phantom.logistics.courier.AirCourierLaunchRules;
@@ -23,7 +26,7 @@ import java.util.stream.Stream;
 
 final class Warehouse {
     static final String OUTSIDE = "起飞点或发货线路超出仓库唤醒范围，本次取货已取消";
-    static final String MULTIPLE = "此频道绑定了多个仓库，无法临时加载，本次取货已取消";
+    static final String MULTIPLE = "此频道的供货点分布超出单次唤醒范围，本次取货已取消";
     static final String INVALID = "仓库布局或动力已变化，请检查打包机、幻翼港口和起飞传送带";
     record Area(ResourceKey<Level> dimension, ChunkPos chunk, int side) {
         Area(ResourceKey<Level> dimension, ChunkPos chunk) { this(dimension, chunk, 1); }
@@ -47,7 +50,20 @@ final class Warehouse {
             return pos;
         }
     }
-    record Route(UUID network, GlobalPos link, BlockPos input, BlockPos end) {}
+
+    record SupplyBounds(ResourceKey<Level> dimension, int minX, int minZ, int maxX, int maxZ) {
+        Area anchor() {
+            // The lower midpoint pairs with Area's east/south bias for even widths.
+            return new Area(dimension, new ChunkPos(minX + (maxX - minX) / 2, minZ + (maxZ - minZ) / 2));
+        }
+
+        boolean fits(Area area) {
+            return dimension.equals(area.dimension()) && area.contains(new ChunkPos(minX, minZ))
+                && area.contains(new ChunkPos(maxX, maxZ));
+        }
+    }
+    record Route(PackagerLinkBlockEntity link, PackagerBlockEntity machine, IdentifiedInventory inventory,
+                 BlockPos input, BlockPos end) {}
     static final class Refusal extends RuntimeException {
         Refusal(String reason) { super(reason); }
     }
@@ -57,25 +73,34 @@ final class Warehouse {
         return data == null ? Set.of() : data.totalLinks;
     }
 
-    static Area singleArea(Set<GlobalPos> links) {
+    static SupplyBounds supplyBounds(Set<GlobalPos> links) {
         if (links.isEmpty()) throw new Refusal("发报机已选中频道，但机械动力找不到该频道的供货物流链接");
-        Area area = Area.at(links.iterator().next());
-        if (links.stream().anyMatch(pos -> !Area.at(pos).equals(area))) throw new Refusal(MULTIPLE);
-        return area;
+        var dimension = links.iterator().next().dimension();
+        int minX = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+        for (GlobalPos link : links) {
+            if (!link.dimension().equals(dimension)) throw new Refusal("此频道的供货点分布在不同维度，本次取货已取消");
+            int x = SectionPos.blockToSectionCoord(link.pos().getX());
+            int z = SectionPos.blockToSectionCoord(link.pos().getZ());
+            minX = Math.min(minX, x);
+            minZ = Math.min(minZ, z);
+            maxX = Math.max(maxX, x);
+            maxZ = Math.max(maxZ, z);
+        }
+        return new SupplyBounds(dimension, minX, minZ, maxX, maxZ);
     }
 
     static List<Route> inspectRoutes(ServerLevel level, Area area, Set<GlobalPos> links, UUID network, String address) {
         var routes = new ArrayList<Route>(links.size());
         for (GlobalPos link : links) {
             Route route = inspect(level, area, link.pos(), address);
-            if (!route.network().equals(network)) throw new Refusal(INVALID);
+            if (!route.link().behaviour.freqId.equals(network)) throw new Refusal(INVALID);
             routes.add(route);
         }
         return routes;
     }
 
     static Route inspect(ServerLevel level, Area area, BlockPos pos, String address) {
-        var location = GlobalPos.of(level.dimension(), pos);
         area.check(pos);
         if (!(level.getBlockEntity(pos) instanceof PackagerLinkBlockEntity link))
             throw new Refusal("指定位置没有物流链接");
@@ -83,7 +108,10 @@ final class Warehouse {
         PackagerBlockEntity packager = link.getPackager();
         if (packager == null) throw new Refusal("物流链接已禁用或没有连接打包机");
         BlockPos input = area.check(packager.targetInventory.getTarget().getOpposite().getPos());
-        if (!packager.targetInventory.hasInventory()) throw new Refusal("打包机没有可用的取货接口");
+        var inventory = packager.targetInventory.getIdentifiedInventory();
+        if (inventory == null || inventory.handler() instanceof PackagerItemHandler)
+            throw new Refusal("打包机没有可用的取货接口");
+        checkInventoryBounds(area, inventory.identifier());
 
         BlockPos port = null;
         for (Direction side : Direction.values()) {
@@ -126,7 +154,19 @@ final class Warehouse {
         var insertion = BlockEntityBehaviour.get(level, outlet.below(), DirectBeltInputBehaviour.TYPE);
         if (insertion == null || !insertion.canInsertFromSide(facing)
             || !AirCourierLaunchRules.canLaunchFrom(belt, entry.index, forward)) throw new Refusal(INVALID);
-        return new Route(link.behaviour.freqId, location, input, end);
+        return new Route(link, packager, inventory, input, end);
+    }
+
+    static void checkInventoryBounds(Area area, InventoryIdentifier identifier) {
+        // Create exposes the whole footprint for multiblock vaults and double chests.
+        if (identifier instanceof InventoryIdentifier.Bounds bounds) {
+            var box = bounds.bounds();
+            area.check(new BlockPos(box.minX(), box.minY(), box.minZ()));
+            area.check(new BlockPos(box.maxX(), box.maxY(), box.maxZ()));
+        } else if (identifier instanceof InventoryIdentifier.Pair pair) {
+            area.check(pair.first());
+            area.check(pair.second());
+        }
     }
 
     private static BlockPos findChainOutlet(ServerLevel level, Area area, FrogportBlockEntity sender,

@@ -13,23 +13,24 @@ final class Leases<K> {
         boolean ready(K key);
         void release(K key);
     }
-    static final long IDLE = 600;
     private final Tickets<K> tickets;
     private final Map<UUID, Lease<K>> users = new HashMap<>();
+    private final Map<K, SharedArea> areas = new HashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private final Map<Integer, Shipment> orders = new HashMap<>();
-    private final LongSupplier maxAge, cooldown;
+    private final LongSupplier maxAge, cooldown, idle;
 
-    Leases(Tickets<K> tickets, LongSupplier maxAge, LongSupplier cooldown) {
+    Leases(Tickets<K> tickets, LongSupplier maxAge, LongSupplier cooldown, LongSupplier idle) {
         this.tickets = tickets;
         this.maxAge = maxAge;
         this.cooldown = cooldown;
+        this.idle = idle;
     }
 
     private static final class Lease<K> {
         final K key;
         final long openedAt;
-        long idleUntil;
+        long idleSince;
         boolean ready, confirmed, leaving;
         final Set<Integer> pending = new HashSet<>();
 
@@ -39,39 +40,51 @@ final class Leases<K> {
         }
     }
 
-    boolean holds(K key) {
-        return holdsMatching(key::equals);
+    private static final class SharedArea {
+        int users;
+        boolean ready;
+        long lastCheck = Long.MIN_VALUE;
     }
 
-    boolean holdsMatching(Predicate<K> predicate) {
-        return users.values().stream().anyMatch(l -> predicate.test(l.key));
+    boolean holds(K key) {
+        return areas.containsKey(key);
     }
 
     Result open(UUID id, K key, long now) {
         if (remaining(id, now) > 0) return Result.COOLDOWN;
         Lease<K> lease = users.get(id);
         if (lease == null) {
-            if (!holds(key) && !tickets.acquire(key)) return Result.LIMIT;
+            SharedArea shared = areas.get(key);
+            if (shared == null) {
+                if (!tickets.acquire(key)) return Result.LIMIT;
+                shared = new SharedArea();
+                areas.put(key, shared);
+            }
+            shared.users++;
             lease = new Lease<>(key, now);
             users.put(id, lease);
         }
-        if (reachedMaxHold(id, now)) return Result.MAX_HOLD;
-        if (!key.equals(lease.key) || lease.leaving || expired(lease, now)) return Result.BUSY;
+        if (now - lease.openedAt >= maxAge.getAsLong()) return Result.MAX_HOLD;
+        if (!key.equals(lease.key) || lease.leaving || idleExpired(lease, now)) return Result.BUSY;
         return checkReady(lease, now) ? Result.READY : Result.LOADING;
     }
 
     private boolean checkReady(Lease<K> lease, long now) {
-        if (!tickets.ready(lease.key)) return false;
-        if (!lease.ready) {
-            lease.ready = true;
-            lease.idleUntil = now + IDLE;
+        if (lease.ready) return true;
+        SharedArea shared = areas.get(lease.key);
+        // Poll a loading square once per tick, even when several players share it.
+        if (!shared.ready && shared.lastCheck != now) {
+            shared.lastCheck = now;
+            shared.ready = tickets.ready(lease.key);
         }
+        if (!shared.ready) return false;
+        lease.ready = true;
+        lease.idleSince = now;
         return true;
     }
 
-    private boolean expired(Lease<K> lease, long now) {
-        return now - lease.openedAt >= maxAge.getAsLong()
-            || (lease.ready && lease.pending.isEmpty() && now >= lease.idleUntil);
+    private boolean idleExpired(Lease<K> lease, long now) {
+        return lease.ready && lease.pending.isEmpty() && now - lease.idleSince >= idle.getAsLong();
     }
 
     boolean reachedMaxHold(UUID id, long now) {
@@ -79,14 +92,10 @@ final class Leases<K> {
         return lease != null && now - lease.openedAt >= maxAge.getAsLong();
     }
 
-    K heldBy(UUID id) {
-        Lease<K> lease = users.get(id);
-        return lease == null ? null : lease.key;
-    }
-
     K active(UUID id, long now) {
         Lease<K> l = users.get(id);
-        return l != null && !l.leaving && l.ready && !expired(l, now) && tickets.ready(l.key) ? l.key : null;
+        return l != null && !l.leaving && l.ready && now - l.openedAt < maxAge.getAsLong()
+            && !idleExpired(l, now) ? l.key : null;
     }
 
     long remaining(UUID id, long now) {
@@ -107,14 +116,20 @@ final class Leases<K> {
     }
 
     void tick(long now, Predicate<UUID> online, Consumer<UUID> maxHoldReached) {
-        cooldowns.entrySet().removeIf(entry -> remaining(entry.getKey(), now) == 0);
-        for (UUID id : List.copyOf(users.keySet())) {
-            Lease<K> l = users.get(id);
+        long cooldownTicks = cooldown.getAsLong();
+        long maxAgeTicks = maxAge.getAsLong();
+        cooldowns.values().removeIf(releasedAt -> now - releasedAt >= cooldownTicks);
+        var iterator = users.entrySet().iterator();
+        while (iterator.hasNext()) {
+            var entry = iterator.next();
+            UUID id = entry.getKey();
+            Lease<K> l = entry.getValue();
             if (!online.test(id)) l.leaving = true;
-            if (expired(l, now) || (l.leaving && l.pending.isEmpty())) {
-                boolean notify = !l.leaving && reachedMaxHold(id, now);
-                release(id, now);
-                if (notify) maxHoldReached.accept(id);
+            boolean timedOut = now - l.openedAt >= maxAgeTicks;
+            if (timedOut || idleExpired(l, now) || (l.leaving && l.pending.isEmpty())) {
+                iterator.remove();
+                release(id, l, now);
+                if (timedOut && !l.leaving) maxHoldReached.accept(id);
             } else if (!l.ready) checkReady(l, now);
         }
     }
@@ -128,8 +143,15 @@ final class Leases<K> {
 
     private void release(UUID id, long now) {
         Lease<K> lease = users.remove(id);
+        release(id, lease, now);
+    }
+
+    private void release(UUID id, Lease<K> lease, long now) {
         lease.pending.forEach(orders::remove);
-        if (!holds(lease.key)) tickets.release(lease.key);
+        if (--areas.get(lease.key).users == 0) {
+            areas.remove(lease.key);
+            tickets.release(lease.key);
+        }
         if (lease.confirmed && cooldown.getAsLong() > 0) cooldowns.put(id, now);
     }
 
@@ -138,7 +160,7 @@ final class Leases<K> {
         cooldowns.clear();
     }
 
-    long count() { return users.values().stream().map(l -> l.key).distinct().count(); }
+    int count() { return areas.size(); }
     int players() { return users.size(); }
     int pending() { return orders.size(); }
     int onBelt() { return orders.values().stream().mapToInt(s -> s.belt.size()).sum(); }
@@ -186,7 +208,7 @@ final class Leases<K> {
         lease.pending.remove(order);
         if (lease.pending.isEmpty()) {
             if (lease.leaving) release(s.owner, now);
-            else lease.idleUntil = now + IDLE;
+            else lease.idleSince = now;
         }
     }
 }

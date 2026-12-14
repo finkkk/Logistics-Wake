@@ -33,7 +33,7 @@ abstract class PortableStockMixin extends StockTickerBlockEntity {
         if (!(player instanceof ServerPlayer serverPlayer)) return super.getAccurateSummary();
         if (behaviour == null) return new InventorySummary();
         if (LogisticsWake.usesNative(serverPlayer, behaviour.freqId)) return super.getAccurateSummary();
-        return getRecentSummary();
+        return LogisticsWake.accurateStock(serverPlayer, behaviour.freqId);
     }
 
     @Override public boolean broadcastPackageRequest(RequestType type, PackageOrderWithCrafts order,

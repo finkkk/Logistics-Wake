@@ -88,6 +88,10 @@ public final class WakeGameTests {
                 test.assertTrue(LogisticsWake.open(player, network), "automatic warehouse failed to open");
                 test.assertTrue(connection.messages().contains("[物流唤醒] 仓库已唤醒，可以取货了"), "missing wake confirmation");
                 test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 40, "wrong stock");
+                barrel.setItem(0, iron.copyWithCount(41));
+                test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 40, "stock refresh did not reuse the snapshot");
+                test.assertTrue(LogisticsWake.accurateStock(player, network).getCountOf(iron) == 41, "accurate stock used the display cache");
+                barrel.setItem(0, iron.copyWithCount(40));
                 var address = "@" + player.getGameProfile().getName();
                 var request = PackageOrderWithCrafts.simple(List.of(new BigItemStack(iron, 40)));
                 var incomplete = PackageOrderWithCrafts.simple(List.of(new BigItemStack(iron, 32), new BigItemStack(iron, 32)));
@@ -113,6 +117,7 @@ public final class WakeGameTests {
                     "wake order was not identified in chat");
                 test.assertTrue(barrel.getItem(0).isEmpty() && PackageItem.hasOrderData(packager.heldBox)
                     && PackageItem.isFinal(packager.heldBox), "Create did not pack the order");
+                test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 0, "submitted order left stale stock");
                 // Exercise the native launch boundary without simulating port animation or travel time.
                 var carrier = new TransportedItemStack(MiniPhantomItem.createLoaded(packager.heldBox));
                 packager.heldBox = ItemStack.EMPTY;
@@ -175,6 +180,7 @@ public final class WakeGameTests {
         var other = new ChunkPos(4, 3);
         var inside = new CountingTicker(warehouse.getMiddleBlockPosition(100));
         var outside = new CountingTicker(other.getMiddleBlockPosition(100));
+        var lateArrival = new CountingTicker(inside.position.above());
         var fixtureTicket = TicketType.create("logisticswake_test", java.util.Comparator.comparingLong(ChunkPos::toLong));
         test.startSequence().thenWaitUntil(() -> test.assertTrue(access.logisticswake$isDimensionIdle(), "Nether still ticking naturally"))
             .thenExecute(() -> {
@@ -194,15 +200,21 @@ public final class WakeGameTests {
                 test.assertTrue(!LogisticsWake.usesNative(login.player(), network), "idle dimension fell through to native");
                 test.assertTrue(!LogisticsWake.open(login.player(), network), "first click should wake an idle dimension");
                 test.assertTrue(login.messages().contains("[物流唤醒] 正在唤醒仓库，请稍后再次右键"), "missing cross-dimension wake notice");
+                int outsideChecksAtWake = outside.removalChecks;
+                test.runAfterDelay(2, () -> level.addBlockEntityTicker(lateArrival));
                 test.runAfterDelay(5, () -> {
                     try (login) {
                         test.assertTrue(inside.ticks > 0, "woken warehouse did not tick");
+                        test.assertTrue(lateArrival.ticks > 0, "new ticker did not join an already woken warehouse");
                         test.assertTrue(outside.ticks == 0, "wake ticked an unrelated chunk");
+                        test.assertTrue(outside.removalChecks - outsideChecksAtWake <= 2,
+                            "inactive tickers were scanned on every wake tick");
                         test.assertTrue(access.logisticswake$isDimensionIdle(), "wake reset the entire dimension idle timer");
                         test.succeed();
                     } finally {
                         inside.removed = true;
                         outside.removed = true;
+                        lateArrival.removed = true;
                         Create.LOGISTICS.linkRemoved(network, link);
                         level.getChunkSource().removeRegionTicket(fixtureTicket, warehouse, 2, warehouse);
                     }
@@ -213,11 +225,15 @@ public final class WakeGameTests {
     private static final class CountingTicker implements TickingBlockEntity {
         private final BlockPos position;
         private int ticks;
+        private int removalChecks;
         private boolean removed;
 
         private CountingTicker(BlockPos position) { this.position = position; }
         @Override public void tick() { ticks++; }
-        @Override public boolean isRemoved() { return removed; }
+        @Override public boolean isRemoved() {
+            removalChecks++;
+            return removed;
+        }
         @Override public BlockPos getPos() { return position; }
         @Override public String getType() { return "logisticswake:counting"; }
     }
@@ -288,7 +304,7 @@ public final class WakeGameTests {
         var level = test.getLevel();
         var pos = new ChunkPos(137, -137);
         var key = new Warehouse.Area(level.dimension(), pos);
-        var tickets = new LogisticsWake.Tickets(level.getServer(), () -> 16);
+        var tickets = new WakeTickets(level.getServer(), () -> 16);
         tickets.acquire(key);
         test.succeedWhen(() -> {
             test.assertTrue(tickets.ready(key), "remote ticket did not reach block ticking");
@@ -298,7 +314,7 @@ public final class WakeGameTests {
     }
 
     @GameTest(template = "empty")
-    public static void configurableSquaresShareChunkBudget(GameTestHelper test) {
+    public static void warehouseLimitAndSharedChunkTickets(GameTestHelper test) {
         var level = test.getLevel();
         var center = new ChunkPos(136, -136);
         var one = new Warehouse.Area(level.dimension(), center);
@@ -314,25 +330,51 @@ public final class WakeGameTests {
             test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong boundary notice");
         }
         test.assertTrue(three.contains(new ChunkPos(center.x - 1, center.z - 1)), "3x3 was not centered");
+        var firstLink = GlobalPos.of(level.dimension(), center.getMiddleBlockPosition(90));
+        var nearbyLink = GlobalPos.of(level.dimension(), edge);
+        var nearby = Warehouse.supplyBounds(java.util.Set.of(firstLink, nearbyLink));
+        test.assertTrue(nearby.fits(nearby.anchor().withSide(2)), "neighboring suppliers should share a 2x2 warehouse");
+        test.assertTrue(!nearby.fits(nearby.anchor()), "neighboring suppliers cannot fit in 1x1");
+        var gapLink = GlobalPos.of(level.dimension(), new ChunkPos(center.x + 2, center.z).getMiddleBlockPosition(90));
+        var acrossGap = Warehouse.supplyBounds(java.util.Set.of(firstLink, gapLink));
+        test.assertTrue(!acrossGap.fits(acrossGap.anchor().withSide(2)), "2x2 accepted suppliers separated by a chunk");
+        test.assertTrue(acrossGap.fits(acrossGap.anchor().withSide(3)), "3x3 rejected separated suppliers within range");
+        var bounds = new com.simibubi.create.api.packager.InventoryIdentifier.Bounds(
+            net.minecraft.world.level.levelgen.structure.BoundingBox.fromCorners(center.getMiddleBlockPosition(90), edge));
+        Warehouse.checkInventoryBounds(two, bounds);
+        try {
+            Warehouse.checkInventoryBounds(one, bounds);
+            test.fail("accepted a vault extending beyond its wake area");
+        } catch (Warehouse.Refusal e) {
+            test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong storage boundary notice");
+        }
 
-        var cap = new java.util.concurrent.atomic.AtomicInteger(4);
-        var tickets = new LogisticsWake.Tickets(level.getServer(), cap::get);
-        test.assertTrue(tickets.acquire(two) && tickets.count() == 4, "four-chunk wake did not fit");
-        test.assertTrue(!tickets.acquire(three) && tickets.count() == 4, "rejected area changed ticket count");
-        cap.set(9);
-        test.assertTrue(tickets.acquire(three) && tickets.count() == 9, "live limit or sharing failed");
+        var cap = new java.util.concurrent.atomic.AtomicInteger(3);
+        var tickets = new WakeTickets(level.getServer(), cap::get);
+        var second = new Warehouse.Area(level.dimension(), new ChunkPos(center.x + 3, center.z), 2);
+        var third = new Warehouse.Area(level.dimension(), new ChunkPos(center.x + 6, center.z), 2);
+        var overlapping = new Warehouse.Area(level.dimension(), new ChunkPos(center.x + 1, center.z), 2);
+        test.assertTrue(tickets.acquire(two) && tickets.acquire(second) && tickets.acquire(third), "2x2 areas do not fit");
+        test.assertTrue(tickets.warehouses() == 3 && tickets.chunks() == 12, "limit measured chunks instead of warehouses");
+        test.assertTrue(tickets.resolve(one, 3).equals(two), "active warehouse changed size");
+        test.assertTrue(!tickets.acquire(overlapping) && tickets.chunks() == 12, "fourth warehouse exceeded limit");
+        cap.set(4);
+        test.assertTrue(tickets.acquire(overlapping) && tickets.chunks() == 14, "overlap did not share tickets");
         tickets.release(two);
-        test.assertTrue(tickets.count() == 9, "shared chunks released too soon");
-        tickets.release(three);
-        test.assertTrue(tickets.count() == 0, "tickets leaked");
+        test.assertTrue(tickets.warehouses() == 3 && tickets.chunks() == 12, "shared chunks released too soon");
+        tickets.release(overlapping);
+        tickets.release(second);
+        tickets.release(third);
+        test.assertTrue(tickets.warehouses() == 0 && tickets.chunks() == 0, "tickets leaked");
 
         var dispatcher = level.getServer().getCommands().getDispatcher();
         var owner = level.getServer().createCommandSourceStack();
-        for (String key : List.of("cooldownSeconds", "maxHoldSeconds", "maxChunks", "wakeChunkSide")) {
+        for (String key : List.of("cooldownSeconds", "maxHoldSeconds", "maxWarehouses", "wakeChunkSide", "idleReleaseSeconds")) {
             int value = switch (key) {
                 case "cooldownSeconds" -> 60;
                 case "maxHoldSeconds" -> 300;
-                case "maxChunks" -> 16;
+                case "maxWarehouses" -> 3;
+                case "idleReleaseSeconds" -> 30;
                 default -> 1;
             };
             try {

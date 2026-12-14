@@ -7,12 +7,16 @@ public class LeaseChecks {
     static class FakeTickets implements Leases.Tickets<String> {
         Set<String> held = new HashSet<>();
         boolean ready;
+        int readyChecks;
         public boolean acquire(String key) {
             if (!held.isEmpty()) return false;
             check(held.add(key));
             return true;
         }
-        public boolean ready(String key) { return ready && held.contains(key); }
+        public boolean ready(String key) {
+            readyChecks++;
+            return ready && held.contains(key);
+        }
         public void release(String key) { check(held.remove(key)); }
     }
     static void check(boolean value) { if (!value) throw new AssertionError(); }
@@ -21,7 +25,7 @@ public class LeaseChecks {
         var a = UUID.randomUUID();
         var b = UUID.randomUUID();
         var tickets = new FakeTickets();
-        var l = new Leases<>(tickets, () -> 6000, () -> 1200);
+        var l = new Leases<>(tickets, () -> 6000, () -> 1200, () -> 600);
         var expired = new HashSet<UUID>();
         check(l.open(a, "A", 0) == LOADING);
         check(l.open(a, "A", 10) == LOADING);
@@ -29,8 +33,10 @@ public class LeaseChecks {
         check(l.open(b, "B", 10) == LIMIT);
         tickets.ready = true;
         l.tick(20, id -> true, expired::add);
+        int checksWhenReady = tickets.readyChecks;
         check(l.open(a, "A", 500) == READY);
         check(l.open(b, "A", 510) == READY);
+        check(tickets.readyChecks == checksWhenReady);
         check(l.confirm(a));
         check(!l.confirm(a));
         check(l.count() == 1 && l.players() == 2);
@@ -82,7 +88,8 @@ public class LeaseChecks {
 
         var hold = new java.util.concurrent.atomic.AtomicLong(6000);
         var cooldown = new java.util.concurrent.atomic.AtomicLong(1200);
-        var live = new Leases<>(tickets, hold::get, cooldown::get);
+        var idle = new java.util.concurrent.atomic.AtomicLong(600);
+        var live = new Leases<>(tickets, hold::get, cooldown::get, idle::get);
         check(live.open(a, "A", 0) == READY);
         live.confirm(a);
         live.begin(a, 1, 1);
@@ -94,6 +101,15 @@ public class LeaseChecks {
         cooldown.set(140);
         check(live.open(a, "A", 759) == COOLDOWN && live.remaining(a, 759) == 1);
         check(live.open(a, "A", 760) == READY);
+        live.begin(a, 2, 1);
+        idle.set(40);
+        live.tick(900, id -> true, expired::add);
+        check(live.active(a, 900).equals("A"));
+        live.observe("A"::equals, 2, first, true, true, 900);
+        live.tick(939, id -> true, expired::add);
+        check(live.active(a, 939).equals("A"));
+        live.tick(940, id -> true, expired::add);
+        check(live.active(a, 940) == null && tickets.held.isEmpty());
         System.out.println("Lease checks passed");
     }
 }

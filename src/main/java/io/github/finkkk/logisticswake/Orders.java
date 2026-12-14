@@ -19,22 +19,15 @@ final class Orders {
     private final List<Source> sources = new ArrayList<>();
     final InventorySummary stock = new InventorySummary();
 
-    Orders(ServerLevel level, List<Route> routes) {
-        List<PackagerLinkBlockEntity> links = new ArrayList<>();
-        for (Route route : routes) {
-            links.add((PackagerLinkBlockEntity) level.getBlockEntity(route.link().pos()));
-        }
-        links.sort(Comparator.comparingInt(l -> l.behaviour.redstonePower));
+    Orders(List<Route> routes) {
+        routes.sort(Comparator.comparingInt(route -> route.link().behaviour.redstonePower));
         List<IdentifiedInventory> seen = new ArrayList<>();
-        for (var link : links) {
-            var machine = link.getPackager();
-            if (machine == null) throw new Refusal(INVALID);
+        for (Route route : routes) {
+            var machine = route.machine();
             if (seen.stream().anyMatch(machine::isTargetingSameInventory)) continue;
-            var inventory = machine.targetInventory.getIdentifiedInventory();
-            if (inventory == null) throw new Refusal(INVALID);
+            var inventory = route.inventory();
             seen.add(inventory);
             var handler = inventory.handler();
-            if (handler instanceof PackagerItemHandler) throw new Refusal(INVALID);
             InventorySummary available = new InventorySummary();
             // Only advertise stock the interface allows us to extract.
             for (int slot = 0; slot < handler.getSlots(); slot++) {
