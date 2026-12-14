@@ -60,8 +60,8 @@ public final class WakeGameTests {
                 level.setBlock(machine.east(), Blocks.BARREL.defaultBlockState(), 2);
                 level.setBlock(machine, AllBlocks.PACKAGER.getDefaultState().setValue(PackagerBlock.FACING, Direction.WEST), 2);
                 level.setBlock(link, AllBlocks.STOCK_LINK.getDefaultState().setValue(PackagerLinkBlock.FACE, AttachFace.FLOOR), 2);
-                level.setBlock(machine.west(), com.yision.phantom.registry.AllBlocks.PHANTOMPORT.getDefaultState()
-                    .setValue(PhantomPortBlock.FACING, Direction.WEST), 2);
+                var portState = com.yision.phantom.registry.AllBlocks.PHANTOMPORT.getDefaultState()
+                    .setValue(PhantomPortBlock.FACING, Direction.WEST);
                 for (int i = 0; i < 3; i++) {
                     var part = i == 0 ? BeltPart.START : i == 1 ? BeltPart.MIDDLE : BeltPart.END;
                     level.setBlock(start.west(i), AllBlocks.BELT.getDefaultState()
@@ -82,12 +82,10 @@ public final class WakeGameTests {
                 var iron = new ItemStack(Items.IRON_INGOT);
                 barrel.setItem(0, iron.copyWithCount(40));
                 var area = Warehouse.Area.at(linkPos);
-                var route = Warehouse.inspect(level, area, link, null);
-                test.assertTrue(route.input().equals(machine.east()) && route.end().equals(start.west(2)), "wrong route");
                 test.assertTrue(!LogisticsWake.usesNative(player, network), "wake ticket bypassed wake validation");
-                test.assertTrue(LogisticsWake.open(player, network), "automatic warehouse failed to open");
-                test.assertTrue(connection.messages().contains("[物流唤醒] 仓库已唤醒，可以取货了"), "missing wake confirmation");
-                test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 40, "wrong stock");
+                test.assertTrue(LogisticsWake.open(player, network), "missing port prevented opening the terminal");
+                test.assertTrue(connection.messages().contains("[物流唤醒] 仓库已唤醒，可以查看库存"), "missing wake confirmation");
+                test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 40, "missing port hid warehouse stock");
                 barrel.setItem(0, iron.copyWithCount(41));
                 test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 40, "stock refresh did not reuse the snapshot");
                 test.assertTrue(LogisticsWake.accurateStock(player, network).getCountOf(iron) == 41, "accurate stock used the display cache");
@@ -100,10 +98,13 @@ public final class WakeGameTests {
                 Create.LOGISTICS.linkAdded(network, second, player.getUUID());
                 test.assertTrue(!LogisticsWake.order(player, network, request, address), "accepted newly linked warehouse");
                 Create.LOGISTICS.linkRemoved(network, second);
+                level.setBlock(machine.west(), portState, 2);
                 var controller = (BeltBlockEntity) level.getBlockEntity(start);
                 controller.beltLength = 9;
+                controller.setSpeed(0);
+                test.assertTrue(LogisticsWake.accurateStock(player, network).getCountOf(iron) == 40, "crossing belt hid warehouse stock");
                 try {
-                    Warehouse.inspect(level, area, link, address);
+                    Warehouse.checkDispatchBounds(level, area, machine, address);
                     test.fail("layout check missed crossing belt");
                 } catch (Warehouse.Refusal e) {
                     test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong crossing rejection");
@@ -111,20 +112,23 @@ public final class WakeGameTests {
                 test.assertTrue(!LogisticsWake.order(player, network, request, address), "packed for a crossing belt");
                 test.assertTrue(barrel.getItem(0).getCount() == 40 && packager.heldBox.isEmpty(), "inventory changed");
                 controller.beltLength = 3;
+                controller.setSpeed(128);
+                level.setBlock(machine.west(), Blocks.AIR.defaultBlockState(), 2);
                 test.assertTrue(!LogisticsWake.order(player, network, request, "@offline"), "offline recipient");
-                test.assertTrue(LogisticsWake.order(player, network, request, address), "server rejected a complete order");
+                test.assertTrue(LogisticsWake.order(player, network, request, address), "missing port stopped native packing");
                 test.assertTrue(connection.messages().contains("[物流唤醒] 已从临时唤醒的仓库提交取货订单"),
                     "wake order was not identified in chat");
                 test.assertTrue(barrel.getItem(0).isEmpty() && PackageItem.hasOrderData(packager.heldBox)
                     && PackageItem.isFinal(packager.heldBox), "Create did not pack the order");
                 test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 0, "submitted order left stale stock");
                 // Exercise the native launch boundary without simulating port animation or travel time.
+                level.setBlock(machine.west(), portState, 2);
                 var carrier = new TransportedItemStack(MiniPhantomItem.createLoaded(packager.heldBox));
                 packager.heldBox = ItemStack.EMPTY;
                 carrier.insertedAt = 0;
                 AirCourierBeltHooks.alignCourierLaunchStack(controller, carrier);
                 test.assertTrue(AirCourierBeltHooks.tryLaunchCourierAtEnd(controller, carrier, 2.6f), "handoff failed");
-                checkChainRoute(test, level, machine.south(3), machine.west(), start.west(2));
+                checkChainRoute(test, level, machine.south(3), machine.west(), controller);
             } finally {
                 connection.close();
             }
@@ -132,7 +136,7 @@ public final class WakeGameTests {
     }
 
     private static void checkChainRoute(GameTestHelper test, ServerLevel level, BlockPos machine, BlockPos flightPort,
-                                        BlockPos takeoff) {
+                                        BeltBlockEntity belt) {
         var link = machine.south();
         var senderPos = machine.above();
         var receiverPos = flightPort.above();
@@ -161,11 +165,18 @@ public final class WakeGameTests {
         receiver.addressFilter = "@*";
         receiver.target.register(receiver, level, receiverPos);
         var area = Warehouse.Area.at(GlobalPos.of(level.dimension(), link));
-        var route = Warehouse.inspect(level, area, link, "@WakeTest");
-        test.assertTrue(route.end().equals(takeoff), "did not resolve the frogport chain to its takeoff");
+        Warehouse.checkDispatchBounds(level, area, machine, "@WakeTest");
+        belt.beltLength = 9;
+        try {
+            Warehouse.checkDispatchBounds(level, area, machine, "@WakeTest");
+            test.fail("chain bounds check missed the receiving port's crossing launch belt");
+        } catch (Warehouse.Refusal e) {
+            test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong launch belt boundary rejection");
+        }
+        belt.beltLength = 3;
         outgoing.connections.add(new BlockPos(16, 0, 0));
         try {
-            Warehouse.inspect(level, area, link, "@WakeTest");
+            Warehouse.checkDispatchBounds(level, area, machine, "@WakeTest");
             test.fail("accepted chain extending outside the warehouse");
         } catch (Warehouse.Refusal e) {
             test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong chain boundary rejection");

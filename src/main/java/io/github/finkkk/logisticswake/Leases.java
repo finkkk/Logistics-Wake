@@ -110,11 +110,6 @@ final class Leases<K> {
         return true;
     }
 
-    void rejectLayout(UUID id, K key, long now) {
-        Lease<K> lease = users.get(id);
-        if (lease != null && lease.key.equals(key) && lease.pending.isEmpty()) release(id, now);
-    }
-
     void tick(long now, Predicate<UUID> online, Consumer<UUID> maxHoldReached) {
         long cooldownTicks = cooldown.getAsLong();
         long maxAgeTicks = maxAge.getAsLong();

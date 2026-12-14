@@ -82,7 +82,7 @@ public class LeaseChecks {
         l.tick(12000, id -> false, expired::add);
         check(l.count() == 0 && l.pending() == 0 && tickets.held.isEmpty());
         check(l.open(a, "A", 12001) == READY);
-        l.rejectLayout(a, "A", 12001);
+        l.logout(a, 12001);
         check(l.count() == 0 && l.remaining(a, 12001) == 0 && tickets.held.isEmpty());
         check(expired.isEmpty());
 

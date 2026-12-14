@@ -4,19 +4,16 @@ import com.simibubi.create.Create;
 import com.simibubi.create.api.packager.InventoryIdentifier;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import com.simibubi.create.content.kinetics.belt.*;
-import com.simibubi.create.content.kinetics.belt.behaviour.DirectBeltInputBehaviour;
 import com.simibubi.create.content.kinetics.chainConveyor.ChainConveyorBlockEntity;
 import com.simibubi.create.content.logistics.box.PackageItem;
 import com.simibubi.create.content.logistics.packagePort.PackagePortTarget.ChainConveyorFrogportTarget;
 import com.simibubi.create.content.logistics.packagePort.frogport.FrogportBlockEntity;
-import com.simibubi.create.foundation.blockEntity.behaviour.BlockEntityBehaviour;
 import com.simibubi.create.content.logistics.funnel.*;
 import com.simibubi.create.content.logistics.packager.PackagerBlockEntity;
 import com.simibubi.create.content.logistics.packager.IdentifiedInventory;
 import com.simibubi.create.content.logistics.packager.PackagerItemHandler;
 import com.simibubi.create.content.logistics.packagerLink.*;
 import com.yision.phantom.block.phantomport.*;
-import com.yision.phantom.logistics.courier.AirCourierLaunchRules;
 import net.minecraft.core.*;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
@@ -27,7 +24,6 @@ import java.util.stream.Stream;
 final class Warehouse {
     static final String OUTSIDE = "起飞点或发货线路超出仓库唤醒范围，本次取货已取消";
     static final String MULTIPLE = "此频道的供货点分布超出单次唤醒范围，本次取货已取消";
-    static final String INVALID = "仓库布局或动力已变化，请检查打包机、幻翼港口和起飞传送带";
     record Area(ResourceKey<Level> dimension, ChunkPos chunk, int side) {
         Area(ResourceKey<Level> dimension, ChunkPos chunk) { this(dimension, chunk, 1); }
         static Area at(GlobalPos pos) { return new Area(pos.dimension(), new ChunkPos(pos.pos())); }
@@ -46,7 +42,7 @@ final class Warehouse {
         }
 
         BlockPos check(BlockPos pos) {
-            if (!contains(new ChunkPos(pos))) throw new Refusal(OUTSIDE);
+            if (!contains(new ChunkPos(pos))) throw new OutsideArea();
             return pos;
         }
     }
@@ -62,10 +58,13 @@ final class Warehouse {
                 && area.contains(new ChunkPos(maxX, maxZ));
         }
     }
-    record Route(PackagerLinkBlockEntity link, PackagerBlockEntity machine, IdentifiedInventory inventory,
-                 BlockPos input, BlockPos end) {}
-    static final class Refusal extends RuntimeException {
+    record Supply(PackagerLinkBlockEntity link, PackagerBlockEntity machine, IdentifiedInventory inventory) {}
+    static class Refusal extends RuntimeException {
         Refusal(String reason) { super(reason); }
+    }
+
+    private static final class OutsideArea extends Refusal {
+        OutsideArea() { super(OUTSIDE); }
     }
 
     static Set<GlobalPos> links(UUID network) {
@@ -90,71 +89,70 @@ final class Warehouse {
         return new SupplyBounds(dimension, minX, minZ, maxX, maxZ);
     }
 
-    static List<Route> inspectRoutes(ServerLevel level, Area area, Set<GlobalPos> links, UUID network, String address) {
-        var routes = new ArrayList<Route>(links.size());
-        for (GlobalPos link : links) {
-            Route route = inspect(level, area, link.pos(), address);
-            if (!route.link().behaviour.freqId.equals(network)) throw new Refusal(INVALID);
-            routes.add(route);
+    static List<Supply> supplies(ServerLevel level, Area area, Set<GlobalPos> links, UUID network, boolean ordering) {
+        var supplies = new ArrayList<Supply>(links.size());
+        for (GlobalPos location : links) {
+            BlockPos pos = location.pos();
+            if (!(level.getBlockEntity(pos) instanceof PackagerLinkBlockEntity link)
+                || !network.equals(link.behaviour.freqId) || link.behaviour.redstonePower == 15) continue;
+            try {
+                area.check(pos);
+                area.check(pos.relative(PackagerLinkBlock.getConnectedDirection(link.getBlockState()).getOpposite()));
+                PackagerBlockEntity packager = link.getPackager();
+                if (packager == null) continue;
+                area.check(packager.targetInventory.getTarget().getOpposite().getPos());
+                var inventory = packager.targetInventory.getIdentifiedInventory();
+                if (inventory == null || inventory.handler() instanceof PackagerItemHandler) continue;
+                checkInventoryBounds(area, inventory.identifier());
+                supplies.add(new Supply(link, packager, inventory));
+            } catch (OutsideArea e) {
+                // The terminal can still show stock from other suppliers inside this wake area.
+                if (ordering) throw e;
+            }
         }
-        return routes;
+        return supplies;
     }
 
-    static Route inspect(ServerLevel level, Area area, BlockPos pos, String address) {
-        area.check(pos);
-        if (!(level.getBlockEntity(pos) instanceof PackagerLinkBlockEntity link))
-            throw new Refusal("指定位置没有物流链接");
-        BlockPos machine = area.check(pos.relative(PackagerLinkBlock.getConnectedDirection(link.getBlockState()).getOpposite()));
-        PackagerBlockEntity packager = link.getPackager();
-        if (packager == null) throw new Refusal("物流链接已禁用或没有连接打包机");
-        BlockPos input = area.check(packager.targetInventory.getTarget().getOpposite().getPos());
-        var inventory = packager.targetInventory.getIdentifiedInventory();
-        if (inventory == null || inventory.handler() instanceof PackagerItemHandler)
-            throw new Refusal("打包机没有可用的取货接口");
-        checkInventoryBounds(area, inventory.identifier());
-
-        BlockPos port = null;
+    static void checkDispatchBounds(ServerLevel level, Area area, BlockPos machine, String address) {
+        // Only enforce spatial limits on known infrastructure. Equipment failures are handled by the native transport.
+        Set<BlockPos> power = new HashSet<>();
+        Set<BlockPos> belts = new HashSet<>();
         for (Direction side : Direction.values()) {
             BlockPos adjacent = machine.relative(side);
             if (!level.hasChunkAt(adjacent)) continue;
             if (level.getBlockEntity(adjacent) instanceof PhantomPortBlockEntity p
                 && p.getBlockState().getValue(PhantomPortBlock.FACING) != side.getOpposite()) {
-                if (port != null) throw new Refusal("打包机旁有多个可取货港口，无法确定发货线路");
-                port = area.check(adjacent);
+                checkLaunchBelt(level, area, p, belts, power);
             }
         }
         if (level.getBlockEntity(machine.above()) instanceof FrogportBlockEntity sender
             && sender.target instanceof ChainConveyorFrogportTarget target) {
-            if (port != null) throw new Refusal("打包机有多个可取货出口，无法确定发货线路");
-            port = findChainOutlet(level, area, sender, target, address);
+            checkChainBounds(level, area, sender, target, address, belts, power);
         }
-        if (port == null) throw new Refusal("找不到发货线路，请检查打包机旁的幻翼港口或链式传送蛙港");
-        Direction facing = level.getBlockState(port).getValue(PhantomPortBlock.FACING);
-        BlockPos outlet = area.check(port.relative(facing));
+    }
+
+    private static void checkLaunchBelt(ServerLevel level, Area area, PhantomPortBlockEntity port,
+                                         Set<BlockPos> belts, Set<BlockPos> power) {
+        Direction facing = port.getBlockState().getValue(PhantomPortBlock.FACING);
+        BlockPos outlet = area.check(port.getBlockPos()).relative(facing);
+        if (!level.hasChunkAt(outlet)) return;
         var funnel = level.getBlockState(outlet);
         boolean correct = com.simibubi.create.AllBlocks.ANDESITE_FUNNEL.has(funnel)
             && funnel.getValue(FunnelBlock.FACING) == facing && funnel.getValue(FunnelBlock.EXTRACTING)
             || com.simibubi.create.AllBlocks.ANDESITE_BELT_FUNNEL.has(funnel)
             && funnel.getValue(BeltFunnelBlock.HORIZONTAL_FACING) == facing
             && funnel.getValue(BeltFunnelBlock.SHAPE) != BeltFunnelBlock.Shape.PULLING;
-        if (!correct || !(level.getBlockEntity(outlet.below()) instanceof BeltBlockEntity entry))
-            throw new Refusal("港口正面需要安山漏斗和起飞传送带");
-        area.check(entry.getController());
+        if (!correct) return;
+        area.check(outlet);
+        if (!(level.getBlockEntity(outlet.below()) instanceof BeltBlockEntity entry)) return;
+        if (!belts.add(area.check(entry.getController()))) return;
         BeltBlockEntity belt = entry.getControllerBE();
-        if (belt == null || belt.beltLength <= 0) throw new Refusal(INVALID);
-        boolean forward = belt.getDirectionAwareBeltMovementSpeed() > 0;
-        BlockPos end = area.check(BeltHelper.getPositionForOffset(belt, forward ? belt.beltLength - 1 : 0));
-        Set<BlockPos> visited = new HashSet<>();
+        if (belt == null || belt.beltLength <= 0) return;
         for (int i = 0; i < belt.beltLength; i++) {
             var segment = area.check(BeltHelper.getPositionForOffset(belt, i));
-            if (!(level.getBlockEntity(segment) instanceof BeltBlockEntity part)
-                || !part.getController().equals(belt.getBlockPos()) || part.index != i) throw new Refusal(INVALID);
-            checkPowerSource(level, area, part, visited);
+            if (level.getBlockEntity(segment) instanceof BeltBlockEntity part && part.getController().equals(belt.getBlockPos()))
+                checkPowerSource(level, area, part, power);
         }
-        var insertion = BlockEntityBehaviour.get(level, outlet.below(), DirectBeltInputBehaviour.TYPE);
-        if (insertion == null || !insertion.canInsertFromSide(facing)
-            || !AirCourierLaunchRules.canLaunchFrom(belt, entry.index, forward)) throw new Refusal(INVALID);
-        return new Route(link, packager, inventory, input, end);
     }
 
     static void checkInventoryBounds(Area area, InventoryIdentifier identifier) {
@@ -169,60 +167,49 @@ final class Warehouse {
         }
     }
 
-    private static BlockPos findChainOutlet(ServerLevel level, Area area, FrogportBlockEntity sender,
-                                            ChainConveyorFrogportTarget target, String address) {
+    private static void checkChainBounds(ServerLevel level, Area area, FrogportBlockEntity sender,
+                                          ChainConveyorFrogportTarget target, String address,
+                                          Set<BlockPos> belts, Set<BlockPos> power) {
         BlockPos start = area.check(sender.getBlockPos().offset(target.relativePos));
         var pending = new ArrayDeque<BlockPos>();
         Set<BlockPos> visited = new HashSet<>();
-        Set<BlockPos> power = new HashSet<>();
         Set<BlockPos> receivingFrogports = new HashSet<>();
         pending.add(start);
         while (!pending.isEmpty()) {
             BlockPos pos = area.check(pending.removeFirst());
             if (!visited.add(pos)) continue;
-            if (!(level.getBlockEntity(pos) instanceof ChainConveyorBlockEntity chain) || chain.getSpeed() == 0)
-                throw new Refusal("链式传送带尚未连接或没有动力");
-            if (pos.equals(start) && target.connection != null && !chain.connections.contains(target.connection))
-                throw new Refusal("打包机蛙港没有连接到有效的链式传送带");
+            if (!(level.getBlockEntity(pos) instanceof ChainConveyorBlockEntity chain)) continue;
             checkPowerSource(level, area, chain, power);
             for (BlockPos offset : chain.connections) {
                 BlockPos peer = area.check(pos.offset(offset));
-                if (!(level.getBlockEntity(peer) instanceof ChainConveyorBlockEntity next)
-                    || !next.connections.contains(offset.multiply(-1))) throw new Refusal(INVALID);
-                pending.addLast(peer);
+                if (level.getBlockEntity(peer) instanceof ChainConveyorBlockEntity next
+                    && next.connections.contains(offset.multiply(-1))) pending.addLast(peer);
             }
             collectFrogports(pos, chain.loopPorts, address, receivingFrogports);
             collectFrogports(pos, chain.travelPorts, address, receivingFrogports);
         }
 
-        Set<BlockPos> flightPorts = new HashSet<>();
         for (BlockPos receiver : receivingFrogports) {
             area.check(receiver);
             if (level.getBlockEntity(receiver) instanceof FrogportBlockEntity
-                && level.getBlockEntity(receiver.below()) instanceof PhantomPortBlockEntity) {
-                flightPorts.add(receiver.below());
-            } else if (address != null) {
-                throw new Refusal("收货地址会匹配到未连接幻翼港口的蛙港，本次取货已取消");
+                && level.getBlockEntity(receiver.below()) instanceof PhantomPortBlockEntity port) {
+                checkLaunchBelt(level, area, port, belts, power);
             }
         }
-        if (flightPorts.size() != 1)
-            throw new Refusal("无法确定唯一的起飞港口，请检查链式传送带和接收蛙港的地址筛选");
-        return flightPorts.iterator().next();
     }
 
     private static void collectFrogports(BlockPos chain, Map<BlockPos, ChainConveyorBlockEntity.ConnectedPort> ports,
                                          String address, Set<BlockPos> result) {
         ports.forEach((offset, port) -> {
             String filter = port.filter();
-            if (filter != null && !filter.isBlank() && (address == null || PackageItem.matchAddress(address, filter)))
+            if (filter != null && !filter.isBlank() && PackageItem.matchAddress(address, filter))
                 result.add(chain.offset(offset));
         });
     }
 
     private static void checkPowerSource(ServerLevel level, Area area, KineticBlockEntity node, Set<BlockPos> visited) {
         while (node.source != null && visited.add(node.getBlockPos())) {
-            if (!(level.getBlockEntity(area.check(node.source)) instanceof KineticBlockEntity source))
-                throw new Refusal(INVALID);
+            if (!(level.getBlockEntity(area.check(node.source)) instanceof KineticBlockEntity source)) break;
             node = source;
         }
     }

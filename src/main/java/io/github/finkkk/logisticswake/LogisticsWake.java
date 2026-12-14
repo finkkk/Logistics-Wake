@@ -163,14 +163,8 @@ public final class LogisticsWake {
             switch (leases.open(player.getUUID(), area, now)) {
                 case READY -> {
                     if (needsFirstTick) throw new Refusal("正在唤醒仓库，请稍后再次右键");
-                    try {
-                        inspectRoutes(level, area, links, network, null);
-                    } catch (Refusal failure) {
-                        leases.rejectLayout(player.getUUID(), area, now);
-                        throw failure;
-                    }
                     if (leases.confirm(player.getUUID())) {
-                        player.sendSystemMessage(wakeMessage("仓库已唤醒，可以取货了"));
+                        player.sendSystemMessage(wakeMessage("仓库已唤醒，可以查看库存"));
                     }
                     return true;
                 }
@@ -213,7 +207,7 @@ public final class LogisticsWake {
             var cached = stockCache.get(key);
             if (!accurate && cached != null && now < cached.expiresAt()) return cached.stock();
             // Only terminal display is cached. Orders always validate current routes and retrievable stock.
-            var stock = new Orders(inspectRoutes(access.level(), access.area(), access.links(), network, null)).stock;
+            var stock = new Orders(supplies(access.level(), access.area(), access.links(), network, false)).stock;
             stockCache.put(key, new StockSnapshot(stock, now + STOCK_CACHE_TICKS));
             return stock;
         } catch (Refusal failure) {
@@ -226,8 +220,9 @@ public final class LogisticsWake {
         try {
             var access = access(player, network);
             Orders.recipient(access.level(), address);
-            var local = new Orders(inspectRoutes(access.level(), access.area(), access.links(), network, address));
+            var local = new Orders(supplies(access.level(), access.area(), access.links(), network, true));
             local.prepare(order);
+            local.checkDispatchBounds(access.level(), access.area(), address);
             int id;
             do { id = ThreadLocalRandom.current().nextInt(Integer.MAX_VALUE); } while (leases.known(id));
             leases.begin(player.getUUID(), id, local.machines());

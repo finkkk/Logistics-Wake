@@ -19,13 +19,13 @@ final class Orders {
     private final List<Source> sources = new ArrayList<>();
     final InventorySummary stock = new InventorySummary();
 
-    Orders(List<Route> routes) {
-        routes.sort(Comparator.comparingInt(route -> route.link().behaviour.redstonePower));
+    Orders(List<Supply> suppliers) {
+        suppliers.sort(Comparator.comparingInt(supply -> supply.link().behaviour.redstonePower));
         List<IdentifiedInventory> seen = new ArrayList<>();
-        for (Route route : routes) {
-            var machine = route.machine();
+        for (Supply supply : suppliers) {
+            var machine = supply.machine();
             if (seen.stream().anyMatch(machine::isTargetingSameInventory)) continue;
-            var inventory = route.inventory();
+            var inventory = supply.inventory();
             seen.add(inventory);
             var handler = inventory.handler();
             InventorySummary available = new InventorySummary();
@@ -83,6 +83,10 @@ final class Orders {
     }
 
     int machines() { return plan.size(); }
+
+    void checkDispatchBounds(ServerLevel level, Area area, String address) {
+        for (var machine : plan.keySet()) Warehouse.checkDispatchBounds(level, area, machine.getBlockPos(), address);
+    }
 
     void send(int id, String address, PackageOrderWithCrafts order) {
         var requests = LinkedListMultimap.<PackagerBlockEntity, PackagingRequest>create();
