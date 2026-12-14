@@ -1,0 +1,62 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.143'
+}
+
+group = 'io.github.finkkk.logisticswake'
+version = mod_version
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+sourceSets {
+    checks { compileClasspath += main.output }
+    gameTest { compileClasspath += main.output + main.compileClasspath }
+}
+
+tasks.register('leaseChecks', JavaExec) {
+    classpath = sourceSets.checks.output + sourceSets.main.output
+    mainClass = 'io.github.finkkk.logisticswake.LeaseChecks'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+check.dependsOn leaseChecks
+
+neoForge {
+    version = neo_version
+    runs {
+        server {
+            server()
+            programArgument '--nogui'
+        }
+        gameTestServer {
+            type = 'gameTestServer'
+            gameDirectory = file('run-gametest')
+            systemProperty 'neoforge.enabledGameTestNamespaces', 'logisticswake'
+        }
+    }
+    mods {
+        logisticswake {
+            sourceSet sourceSets.main
+            sourceSet sourceSets.gameTest
+        }
+    }
+}
+
+def modsDir = providers.gradleProperty('localModsDir').getOrElse('libs')
+def createJar = fileTree(modsDir) { include '*create-1.21.1-6.0.10.jar' }.singleFile
+def phantomJar = fileTree(modsDir) { include '*createphantom-1.0.4.jar' }.singleFile
+def companions = tasks.register('extractCompanions', Sync) {
+    from zipTree(createJar)
+    include 'META-INF/jarjar/*.jar'
+    into layout.buildDirectory.dir('companions')
+}
+dependencies {
+    implementation files(createJar, phantomJar)
+    compileOnly files(companions.map { it.destinationDir }).asFileTree.matching { include '**/*.jar' }
+}
+tasks.withType(JavaCompile).configureEach {
+    dependsOn companions
+    options.encoding = 'UTF-8'
+}
+processResources {
+    inputs.property 'modVersion', project.version
+    filesMatching('META-INF/neoforge.mods.toml') { expand modVersion: project.version }
+}
