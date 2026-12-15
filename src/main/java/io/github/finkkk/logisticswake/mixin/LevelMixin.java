@@ -17,6 +17,9 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 
+/**
+ * 空维度补 tick 时只遍历发货区域内的方块实体 ticker，并在 ticker 列表或票据范围变化前复用选择结果。
+ */
 @Mixin(Level.class)
 abstract class LevelMixin implements WarehouseTickerIndex {
     @Unique private List<TickingBlockEntity> logisticswake$selectedTickers;
@@ -42,7 +45,7 @@ abstract class LevelMixin implements WarehouseTickerIndex {
             logisticswake$invalidateTickers();
             return original.call(all);
         }
-        // Keep vanilla initialization and ticker checks, but scan the dimension only when the selection changes.
+        // 保留原版对 ticker 列表的清理和检查，只在选择结果失效时扫描整个维度。
         if (logisticswake$selectedTickers == null) {
             var selected = new ArrayList<TickingBlockEntity>();
             var tickers = original.call(all);

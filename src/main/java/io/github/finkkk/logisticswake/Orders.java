@@ -15,13 +15,15 @@ import org.apache.commons.lang3.mutable.MutableBoolean;
 import java.util.*;
 import static io.github.finkkk.logisticswake.Warehouse.*;
 
+/** 把一次远程订单分配到已识别的供货库存，再交给机械动力打包。读取和可抽取性检查都不实际扣库存。 */
 final class Orders {
-    static final String SHORT = "一次只能加载一个仓库，当前仓库库存不足";
+    static final String INSUFFICIENT_STOCK = "一次只能加载一个仓库，当前仓库库存不足";
     private record Source(PackagerBlockEntity machine, InventorySummary available) {}
     private final List<Source> sources = new ArrayList<>();
     final InventorySummary stock = new InventorySummary();
 
     Orders(List<Supply> suppliers) {
+        // 先按链接的红石信号排序以保证分配顺序稳定，再跳过指向同一库存的重复链接。
         suppliers.sort(Comparator.comparingInt(supply -> supply.link().behaviour.redstonePower));
         List<IdentifiedInventory> seen = new ArrayList<>();
         Set<BlockPos> storages = new HashSet<>();
@@ -33,7 +35,7 @@ final class Orders {
             seen.add(inventory);
             var handler = inventory.handler();
             InventorySummary available = new InventorySummary();
-            // Reading stock must not invoke any extraction path.
+            // 查看库存只调用 getStackInSlot；不能触发任何可能改变容器状态的抽取路径。
             if (handler instanceof BottomlessItemHandler) {
                 available.add(handler.getStackInSlot(0).copy(), 1_000_000_000);
             } else {
@@ -66,6 +68,7 @@ final class Orders {
             wanted.add(line);
         }
         for (var line : wanted.getStacks()) {
+            // 按来源顺序贪心分配；任意物品分不完整单都立即拒绝，库存保持原样。
             int remaining = line.count;
             for (var source : sources) {
                 int count = Math.min(remaining, source.available.getCountOf(line.stack));
@@ -74,12 +77,12 @@ final class Orders {
                 remaining -= count;
                 if (remaining == 0) break;
             }
-            if (remaining != 0) throw new Refusal(SHORT);
+            if (remaining != 0) throw new Refusal(INSUFFICIENT_STOCK);
         }
         for (var entry : plan.entrySet()) {
             if (entry.getKey().isTooBusyFor(LogisticallyLinkedBehaviour.RequestType.PLAYER))
                 throw new Refusal("打包机繁忙，请稍后重试");
-            // Create attempts at most 100 packages per machine. Bound by the worst case.
+            // 每台打包机最多接受 100 个打包请求，这里按最坏情况估算并提前拒绝。
             int stacks = 0;
             for (var a : entry.getValue()) {
                 int size = a.item.getItem().canFitInsideContainerItems() && !PackageItem.isPackage(a.item)
@@ -92,16 +95,13 @@ final class Orders {
 
     int machines() { return plan.size(); }
 
-    void findDispatchChunks(ServerLevel level, Footprint footprint, String address) {
-        for (var machine : plan.keySet()) Warehouse.findDispatchChunks(level, footprint, machine.getBlockPos(), address);
-    }
-
     void checkExtractable() {
         for (var entry : plan.entrySet()) {
             var handler = entry.getKey().targetInventory.getInventory();
-            if (handler == null) throw new Refusal(SHORT);
+            if (handler == null) throw new Refusal(INSUFFICIENT_STOCK);
             if (handler instanceof BottomlessItemHandler) continue;
             try {
+                // 模拟抽取每槽最多一组，确认打包机确实能拿出已分配的数量。
                 for (var line : entry.getValue()) {
                     int remaining = line.amount();
                     for (int slot = 0; remaining > 0 && slot < handler.getSlots(); slot++) {

@@ -12,6 +12,10 @@ import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import org.spongepowered.asm.mixin.*;
 
+/**
+ * 让便携终端在「原版可运行」和「物流唤醒托管」两种库存来源之间切换。
+ * 原版可运行时完全交回幻翼和机械动力，只在远程仓库已就绪时读取物流唤醒的只读快照。
+ */
 @Mixin(value = PortableTickerStockData.class, remap = false)
 abstract class PortableStockMixin extends StockTickerBlockEntity {
     @Shadow @Final private Player player;
@@ -23,7 +27,10 @@ abstract class PortableStockMixin extends StockTickerBlockEntity {
     @Override public InventorySummary getRecentSummary() {
         if (!(player instanceof ServerPlayer serverPlayer)) return super.getRecentSummary();
         if (behaviour == null) return new InventorySummary();
-        if (LogisticsWake.usesNative(serverPlayer, behaviour.freqId)) return super.getRecentSummary();
+        boolean local = LogisticsWake.usesNative(serverPlayer, behaviour.freqId);
+        // 库存刷新时顺带推送按钮状态：仓库后台加载完成后，打开着的终端下一轮刷新就能切到 READY。
+        LogisticsWake.sendTerminalStatus(serverPlayer, behaviour.freqId, local);
+        if (local) return super.getRecentSummary();
         var stock = LogisticsWake.stock(serverPlayer, behaviour.freqId);
         activeLinks = stock.contributingLinks;
         return stock;

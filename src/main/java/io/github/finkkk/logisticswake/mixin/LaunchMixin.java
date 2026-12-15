@@ -8,6 +8,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.*;
 import org.spongepowered.asm.mixin.injection.callback.*;
 
+/** 在幻翼皮带钩子处记录本单包裹的上带时刻和真正起飞的事件。 */
 @Mixin(value = AirCourierBeltHooks.class, remap = false)
 abstract class LaunchMixin {
     @Inject(method = "alignCourierLaunchStack", at = @At("RETURN"))

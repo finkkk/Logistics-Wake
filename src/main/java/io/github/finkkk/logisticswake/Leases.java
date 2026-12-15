@@ -5,7 +5,10 @@ import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
-/** All timestamps are server ticks. A ticket is shared, deadlines are personal. */
+/**
+ * 唤醒额度的账本。仓库票据可由多个玩家共用，但计时和冷却按玩家分别计算。
+ * 所有时间都是服务器 tick，并由 {@link #tick} 驱动过期与释放。
+ */
 final class Leases<K> {
     enum Result { READY, LOADING, BUSY, LIMIT, COOLDOWN, MAX_HOLD }
     interface Tickets<K> {
@@ -47,6 +50,7 @@ final class Leases<K> {
     }
 
     Result open(UUID id, K key, long now) {
+        // 已有记录的玩家不会重复占名额；共享仓库从第二名玩家起复用同一个区域。
         if (remaining(id, now) > 0) return Result.COOLDOWN;
         Lease<K> lease = users.get(id);
         if (lease == null) {
@@ -68,7 +72,7 @@ final class Leases<K> {
     private boolean checkReady(Lease<K> lease, long now) {
         if (lease.ready) return true;
         SharedArea shared = areas.get(lease.key);
-        // Poll the initial tickets once per tick, even when several players share them.
+        // 同一共享区域每个 tick 只真正查询一次票据是否就绪，多个玩家复用结果。
         if (!shared.ready && shared.lastCheck != now) {
             shared.lastCheck = now;
             shared.ready = tickets.ready(lease.key);
@@ -80,6 +84,7 @@ final class Leases<K> {
     }
 
     private boolean idleExpired(Lease<K> lease, long now) {
+        // 正在准备订单或还有未交接包裹时，即使长时间没操作也不算空闲。
         return lease.ready && !lease.preparing && lease.pending.isEmpty() && now - lease.idleSince >= idle.getAsLong();
     }
 
@@ -117,6 +122,7 @@ final class Leases<K> {
         if (lease != null && !lease.confirmed) release(id, now);
     }
 
+    /** 释放到期、空闲或离线后已无在途包裹的个人额度；共享区域的最后一名使用者离开时才撤销票据。 */
     void tick(long now, Predicate<UUID> online, Consumer<UUID> maxHoldReached) {
         long cooldownTicks = cooldown.getAsLong();
         long maxAgeTicks = maxAge.getAsLong();
@@ -196,7 +202,7 @@ final class Leases<K> {
         orders.put(order, new Shipment(id, links));
     }
 
-    // Packages can arrive out of order. A final fragment only closes its own link.
+    // 包裹可能乱序到达；每条链接以带 last 标记的包裹收尾，全部链接的包裹都交接后才结束订单。
     void observe(Predicate<K> positionMatches, int order, Part part, boolean last, boolean launched, long now) {
         Shipment s = orders.get(order);
         if (s == null || part.link < 0 || part.link >= s.links || part.index < 0 || part.index >= 100) return;

@@ -4,5 +4,6 @@
   "package": "io.github.finkkk.logisticswake.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": ["TickerMixin", "PortableStockMixin", "LaunchMixin", "ServerLevelMixin", "LevelMixin"],
+  "client": ["TickerScreenMixin", "TickerOrderScreenMixin", "OrderPacketAccess"],
   "injectors": { "defaultRequire": 1 }
 }

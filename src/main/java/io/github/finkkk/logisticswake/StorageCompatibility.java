@@ -15,6 +15,10 @@ import java.util.Set;
 
 import static io.github.finkkk.logisticswake.Warehouse.*;
 
+/**
+ * 对没有通用多方块物品栏接口的仓储做兼容探测。通过可选的模组类名反射识别，
+ * 缺少对应模组时不会加载它的类；任何反射失败都转成可提示玩家的拒绝原因。
+ */
 final class StorageCompatibility {
     private static final String DRAWERS = "com.jaquadro.minecraft.storagedrawers.";
     private static final String SOPHISTICATED_CONTROLLER =
@@ -47,7 +51,7 @@ final class StorageCompatibility {
             com.mojang.logging.LogUtils.getLogger().warn("Could not discover storage at {}", target, failure);
             throw new Refusal("无法识别 " + namespace + " 的仓储范围，请检查服务端模组版本");
         }
-        // A placed backpack and stand-alone containers expose their slots at the target.
+        // 放置的精妙背包和普通单格容器会直接在 target 处暴露物品栏，无需额外补区块。
         return null;
     }
 
@@ -83,7 +87,7 @@ final class StorageCompatibility {
         while (!next.isEmpty()) {
             BlockPos pos = next.removeFirst();
             if (!visited.add(pos) || level.isOutsideBuildHeight(pos)) continue;
-            // Persisted remote nodes must be readable before the controller validates its bindings.
+            // 已保存的远程节点也要先可读，否则控制器刷新缓存时会丢掉尚未加载的节点。
             if (!footprint.probe(pos)) {
                 missing = true;
                 continue;
@@ -94,6 +98,7 @@ final class StorageCompatibility {
             if (bound != null && bound != controller) continue;
             for (Direction direction : Direction.values()) {
                 BlockPos neighbor = pos.relative(direction);
+                // 以控制器为中心按配置半径搜索相邻节点，与储物抽屉自身的连接范围一致。
                 if (Math.abs(neighbor.getX() - origin.getX()) <= range
                     && Math.abs(neighbor.getY() - origin.getY()) <= range
                     && Math.abs(neighbor.getZ() - origin.getZ()) <= range) next.add(neighbor);
