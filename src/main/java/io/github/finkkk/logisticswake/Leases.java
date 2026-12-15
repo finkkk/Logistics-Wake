@@ -31,7 +31,7 @@ final class Leases<K> {
         final K key;
         final long openedAt;
         long idleSince;
-        boolean ready, confirmed, leaving;
+        boolean ready, confirmed, leaving, preparing;
         final Set<Integer> pending = new HashSet<>();
 
         Lease(K key, long openedAt) {
@@ -44,10 +44,6 @@ final class Leases<K> {
         int users;
         boolean ready;
         long lastCheck = Long.MIN_VALUE;
-    }
-
-    boolean holds(K key) {
-        return areas.containsKey(key);
     }
 
     Result open(UUID id, K key, long now) {
@@ -72,7 +68,7 @@ final class Leases<K> {
     private boolean checkReady(Lease<K> lease, long now) {
         if (lease.ready) return true;
         SharedArea shared = areas.get(lease.key);
-        // Poll a loading square once per tick, even when several players share it.
+        // Poll the initial tickets once per tick, even when several players share them.
         if (!shared.ready && shared.lastCheck != now) {
             shared.lastCheck = now;
             shared.ready = tickets.ready(lease.key);
@@ -84,7 +80,7 @@ final class Leases<K> {
     }
 
     private boolean idleExpired(Lease<K> lease, long now) {
-        return lease.ready && lease.pending.isEmpty() && now - lease.idleSince >= idle.getAsLong();
+        return lease.ready && !lease.preparing && lease.pending.isEmpty() && now - lease.idleSince >= idle.getAsLong();
     }
 
     boolean reachedMaxHold(UUID id, long now) {
@@ -98,16 +94,27 @@ final class Leases<K> {
             && !idleExpired(l, now) ? l.key : null;
     }
 
+    K current(UUID id, long now) {
+        Lease<K> lease = users.get(id);
+        return lease != null && !lease.leaving && !reachedMaxHold(id, now) && !idleExpired(lease, now) ? lease.key : null;
+    }
+
     long remaining(UUID id, long now) {
         Long releasedAt = cooldowns.get(id);
         return releasedAt == null ? 0 : Math.max(0, cooldown.getAsLong() - (now - releasedAt));
     }
 
-    boolean confirm(UUID id) {
+    boolean confirm(UUID id, long now) {
         Lease<K> lease = users.get(id);
         if (lease.confirmed) return false;
         lease.confirmed = true;
+        lease.idleSince = now;
         return true;
+    }
+
+    void cancelUnconfirmed(UUID id, long now) {
+        Lease<K> lease = users.get(id);
+        if (lease != null && !lease.confirmed) release(id, now);
     }
 
     void tick(long now, Predicate<UUID> online, Consumer<UUID> maxHoldReached) {
@@ -176,9 +183,16 @@ final class Leases<K> {
 
     boolean known(int order) { return orders.containsKey(order); }
 
+    void preparing(UUID id, boolean preparing) {
+        var lease = users.get(id);
+        if (lease != null) lease.preparing = preparing;
+    }
+
     void begin(UUID id, int order, int links) {
         if (known(order) || links < 1) throw new IllegalArgumentException();
-        users.get(id).pending.add(order);
+        var lease = users.get(id);
+        lease.preparing = false;
+        lease.pending.add(order);
         orders.put(order, new Shipment(id, links));
     }
 

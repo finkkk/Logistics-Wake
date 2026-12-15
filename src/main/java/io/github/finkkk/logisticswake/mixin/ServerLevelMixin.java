@@ -43,12 +43,16 @@ abstract class ServerLevelMixin extends Level implements WarehouseTickAccess {
         target = "Lnet/minecraft/world/level/entity/PersistentEntitySectionManager;tick()V"))
     private void logisticswake$tickWarehousesInEmptyDimension(BooleanSupplier hasTime, CallbackInfo ci) {
         // Vanilla increments emptyTime before deciding whether to skip entity and block entity ticks.
-        if (emptyTime <= 300 || !LogisticsWake.hasWakingChunks(dimension())) return;
-        logisticswake$tickingWarehouses = true;
-        try {
-            tickBlockEntities();
-        } finally {
-            logisticswake$tickingWarehouses = false;
+        if (!LogisticsWake.hasWakingChunks(dimension())) return;
+        boolean dimensionIdle = emptyTime > 300;
+        if (dimensionIdle) {
+            logisticswake$tickingWarehouses = true;
+            try {
+                tickBlockEntities();
+            } finally {
+                logisticswake$tickingWarehouses = false;
+            }
         }
+        LogisticsWake.tickCourierDrops((ServerLevel) (Object) this, dimensionIdle);
     }
 }

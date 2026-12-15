@@ -3,27 +3,29 @@ package io.github.finkkk.logisticswake;
 import com.yision.phantom.content.logistics.tunablePortableTicker.*;
 import com.yision.phantom.logistics.courier.AirCourierBeltHooks;
 import com.simibubi.create.AllBlocks;
-import com.simibubi.create.content.kinetics.belt.*;
-import com.simibubi.create.content.kinetics.belt.transport.TransportedItemStack;
 import com.simibubi.create.content.kinetics.chainConveyor.ChainConveyorBlockEntity;
-import com.yision.phantom.item.miniphantom.MiniPhantomItem;
 import com.simibubi.create.Create;
 import com.simibubi.create.content.logistics.BigItemStack;
 import com.simibubi.create.content.logistics.box.PackageItem;
-import com.simibubi.create.content.logistics.funnel.FunnelBlock;
 import com.simibubi.create.content.logistics.packager.*;
 import com.simibubi.create.content.logistics.packagerLink.PackagerLinkBlock;
 import com.simibubi.create.content.logistics.packagePort.PackagePortTarget.ChainConveyorFrogportTarget;
 import com.simibubi.create.content.logistics.packagePort.frogport.FrogportBlockEntity;
 import com.simibubi.create.content.logistics.stockTicker.PackageOrderWithCrafts;
-import com.yision.phantom.block.phantomport.PhantomPortBlock;
+import com.simibubi.create.content.logistics.stockTicker.PackageOrderRequestPacket;
+import com.simibubi.create.content.logistics.vault.ItemVaultBlock;
+import com.simibubi.create.content.logistics.vault.ItemVaultBlockEntity;
 import net.minecraft.core.*;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.*;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.entity.BarrelBlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.AttachFace;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import java.util.List;
 import java.util.ArrayList;
 import net.minecraft.gametest.framework.*;
@@ -35,218 +37,340 @@ import net.neoforged.neoforge.gametest.*;
 @GameTestHolder("logisticswake")
 @PrefixGameTestTemplate(false)
 public final class WakeGameTests {
-    @GameTest(template = "empty", timeoutTicks = 600)
+    @GameTest(template = "empty", timeoutTicks = 1000)
     public static void isolatedWarehouse(GameTestHelper test) {
         var level = test.getLevel();
-        var pos = new ChunkPos(142, -142);
-        var machine = pos.getMiddleBlockPosition(110);
+        var chunk = new ChunkPos(142, -143);
+        var machine = chunk.getMiddleBlockPosition(110);
         var link = machine.above();
         var linkPos = GlobalPos.of(level.dimension(), link);
-        var second = GlobalPos.of(level.dimension(), link.east(32));
         var network = java.util.UUID.randomUUID();
-        var connection = TestPlayer.connect(level);
-        var player = connection.player();
-        Create.LOGISTICS.linkAdded(network, linkPos, player.getUUID());
-        Create.LOGISTICS.linkAdded(network, second, player.getUUID());
-        test.assertTrue(!LogisticsWake.open(player, network), "accepted a channel with two unloaded warehouses");
-        test.assertTrue(!level.hasChunkAt(link) && !level.hasChunkAt(second.pos()), "unexpectedly loaded warehouse");
-        Create.LOGISTICS.linkRemoved(network, second);
-        test.assertTrue(!LogisticsWake.open(player, network), "unloaded warehouse should wait for its ticket");
-        test.assertTrue(connection.messages().contains("[物流唤醒] 正在唤醒仓库，请稍后再次右键"), "missing wake start message");
-        test.startSequence().thenWaitUntil(() -> test.assertTrue(level.getChunkSource().isPositionTicking(pos.toLong()),
-            "automatic warehouse ticket did not start block ticking")).thenExecute(() -> {
-            try {
-                var start = machine.west(2).below();
-                level.setBlock(machine.east(), Blocks.BARREL.defaultBlockState(), 2);
-                level.setBlock(machine, AllBlocks.PACKAGER.getDefaultState().setValue(PackagerBlock.FACING, Direction.WEST), 2);
-                level.setBlock(link, AllBlocks.STOCK_LINK.getDefaultState().setValue(PackagerLinkBlock.FACE, AttachFace.FLOOR), 2);
-                var portState = com.yision.phantom.registry.AllBlocks.PHANTOMPORT.getDefaultState()
-                    .setValue(PhantomPortBlock.FACING, Direction.WEST);
-                for (int i = 0; i < 3; i++) {
-                    var part = i == 0 ? BeltPart.START : i == 1 ? BeltPart.MIDDLE : BeltPart.END;
-                    level.setBlock(start.west(i), AllBlocks.BELT.getDefaultState()
-                        .setValue(BeltBlock.HORIZONTAL_FACING, Direction.WEST).setValue(BeltBlock.PART, part), 2);
-                    var belt = (BeltBlockEntity) level.getBlockEntity(start.west(i));
-                    belt.setController(start);
-                    belt.index = i;
-                    belt.beltLength = 3;
-                    belt.setSpeed(128);
-                }
-                level.setBlock(start.above(), AllBlocks.ANDESITE_FUNNEL.getDefaultState()
-                    .setValue(FunnelBlock.FACING, Direction.WEST).setValue(FunnelBlock.EXTRACTING, true), 2);
-                var packager = (PackagerBlockEntity) level.getBlockEntity(machine);
-                packager.targetInventory.findNewCapability();
-                var supply = (com.simibubi.create.content.logistics.packagerLink.PackagerLinkBlockEntity) level.getBlockEntity(link);
-                supply.behaviour.freqId = network;
+        var login = TestPlayer.connect(level);
+        var player = login.player();
+        var iron = new ItemStack(Items.IRON_INGOT);
+        var ticker = new CountingTicker(machine);
+        test.startSequence().thenExecute(() -> {
+            level.setBlock(machine.east(), Blocks.BARREL.defaultBlockState(), 2);
+            level.setBlock(machine, AllBlocks.PACKAGER.getDefaultState().setValue(PackagerBlock.FACING, Direction.WEST), 2);
+            level.setBlock(link, AllBlocks.STOCK_LINK.getDefaultState().setValue(PackagerLinkBlock.FACE, AttachFace.FLOOR), 2);
+            var beltStart = machine.west(2).below();
+            var portPos = machine.west();
+            level.setBlock(portPos, com.yision.phantom.registry.AllBlocks.PHANTOMPORT.getDefaultState()
+                .setValue(com.yision.phantom.block.phantomport.PhantomPortBlock.FACING, Direction.WEST), 2);
+            var port = (com.yision.phantom.block.phantomport.PhantomPortBlockEntity) level.getBlockEntity(portPos);
+            port.clearContent();
+            port.getCarrierInventory().setStackInSlot(0, com.yision.phantom.registry.AllItems.MINI_PHANTOM.asStack());
+            var beltEnd = beltStart.west(3);
+            var shaft = AllBlocks.SHAFT.getDefaultState().setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.AXIS, Direction.Axis.Z);
+            level.setBlock(beltStart, shaft, 2);
+            level.setBlock(beltEnd, shaft, 2);
+            com.simibubi.create.content.kinetics.belt.item.BeltConnectorItem.createBelts(level, beltStart, beltEnd);
+            com.simibubi.create.content.kinetics.belt.BeltBlock.initBelt(level, beltStart);
+            var motorPos = beltStart.north();
+            level.setBlock(motorPos, AllBlocks.CREATIVE_MOTOR.getDefaultState()
+                .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.FACING, Direction.SOUTH), 2);
+            var motor = (com.simibubi.create.content.kinetics.motor.CreativeMotorBlockEntity) level.getBlockEntity(motorPos);
+            motor.generatedSpeed.setValue(128);
+            level.setBlock(beltStart.above(), AllBlocks.ANDESITE_FUNNEL.getDefaultState()
+                .setValue(com.simibubi.create.content.logistics.funnel.FunnelBlock.FACING, Direction.WEST)
+                .setValue(com.simibubi.create.content.logistics.funnel.FunnelBlock.EXTRACTING, true), 2);
+            var supply = (com.simibubi.create.content.logistics.packagerLink.PackagerLinkBlockEntity) level.getBlockEntity(link);
+            supply.behaviour.freqId = network;
+            Create.LOGISTICS.linkAdded(network, linkPos, player.getUUID());
+            ((BarrelBlockEntity) level.getBlockEntity(machine.east())).setItem(0, iron.copyWithCount(40));
+            level.addBlockEntityTicker(ticker);
+            LogisticsWake.open(player, network);
+        }).thenWaitUntil(() -> test.assertTrue(LogisticsWake.open(player, network), "warehouse still loading"))
+            .thenExecuteAfter(4, () -> {
                 var barrel = (BarrelBlockEntity) level.getBlockEntity(machine.east());
-                var iron = new ItemStack(Items.IRON_INGOT);
-                barrel.setItem(0, iron.copyWithCount(40));
-                var area = Warehouse.Area.at(linkPos);
-                test.assertTrue(!LogisticsWake.usesNative(player, network), "wake ticket bypassed wake validation");
-                test.assertTrue(LogisticsWake.open(player, network), "missing port prevented opening the terminal");
-                test.assertTrue(connection.messages().contains("[物流唤醒] 仓库已唤醒，可以查看库存"), "missing wake confirmation");
                 test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 40, "missing port hid warehouse stock");
-                barrel.setItem(0, iron.copyWithCount(41));
-                test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 40, "stock refresh did not reuse the snapshot");
-                test.assertTrue(LogisticsWake.accurateStock(player, network).getCountOf(iron) == 41, "accurate stock used the display cache");
-                barrel.setItem(0, iron.copyWithCount(40));
+                test.assertTrue(ticker.ticks == 0 && barrel.getItem(0).getCount() == 40, "view ran warehouse equipment");
+                test.assertTrue(!level.getChunkSource().isPositionTicking(chunk.toLong()), "view reached block ticking");
                 var address = "@" + player.getGameProfile().getName();
                 var request = PackageOrderWithCrafts.simple(List.of(new BigItemStack(iron, 40)));
                 var incomplete = PackageOrderWithCrafts.simple(List.of(new BigItemStack(iron, 32), new BigItemStack(iron, 32)));
                 test.assertTrue(!LogisticsWake.order(player, network, incomplete, address), "accepted incomplete order");
-
-                Create.LOGISTICS.linkAdded(network, second, player.getUUID());
-                test.assertTrue(!LogisticsWake.order(player, network, request, address), "accepted newly linked warehouse");
-                Create.LOGISTICS.linkRemoved(network, second);
-                level.setBlock(machine.west(), portState, 2);
-                var controller = (BeltBlockEntity) level.getBlockEntity(start);
-                controller.beltLength = 9;
-                controller.setSpeed(0);
-                test.assertTrue(LogisticsWake.accurateStock(player, network).getCountOf(iron) == 40, "crossing belt hid warehouse stock");
-                try {
-                    Warehouse.checkDispatchBounds(level, area, machine, address);
-                    test.fail("layout check missed crossing belt");
-                } catch (Warehouse.Refusal e) {
-                    test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong crossing rejection");
+                test.assertTrue(!LogisticsWake.order(player, network, request, "@offline"), "accepted offline recipient");
+                var tickerItem = com.yision.phantom.registry.AllItems.TUNABLE_PORTABLE_TICKER.asStack();
+                var card = com.yision.phantom.registry.AllItems.STORAGE_CHANNEL_EXTENSION_CARD.asStack();
+                com.yision.phantom.item.storagecard.StorageChannelExtensionCardItem.assignFrequency(card, player, network);
+                TunablePortableTickerItem.setCards(tickerItem, List.of(card));
+                player.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, tickerItem);
+                var locator = TunablePortableTickerLocator.fromHand(net.minecraft.world.InteractionHand.MAIN_HAND);
+                TunablePortableTickerItem.openMenu(player, locator, false);
+                test.assertTrue(player.containerMenu instanceof TunablePortableTickerMenu, "Phantom did not open its server menu");
+                var menu = (TunablePortableTickerMenu) player.containerMenu;
+                new TunablePortableTickerConfigurationPacket(locator, menu.channel, network, menu.sessionId, 0,
+                    new PackageOrderRequestPacket(player.blockPosition(), request, address, false)).handle(player);
+                test.assertTrue(login.messages().contains("[物流唤醒] 正在准备本单的发货线路"), "real terminal packet did not queue the order: " + login.messages());
+                test.assertTrue(!LogisticsWake.order(player, network, request, address), "accepted duplicate pending order");
+                test.assertTrue(barrel.getItem(0).getCount() == 40, "queued order deducted before dispatch");
+            }).thenWaitUntil(() -> test.assertTrue(login.messages().contains("[物流唤醒] 已从临时唤醒的仓库提交取货订单"),
+            "order did not dispatch")).thenWaitUntil(() -> {
+                test.assertTrue(!com.yision.phantom.logistics.courier.AirCourierTaskManager.getHudSnapshots(level.getServer()).isEmpty(),
+                    "no courier launched from the warehouse belt");
+            }).thenExecute(() -> {
+                try (login) {
+                    var barrel = (BarrelBlockEntity) level.getBlockEntity(machine.east());
+                    test.assertTrue(ticker.ticks > 0 && barrel.getItem(0).isEmpty(), "Create did not pack the promoted order");
+                    test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 0, "stale stock after dispatch");
+                } finally {
+                    ticker.removed = true;
+                    Create.LOGISTICS.linkRemoved(network, linkPos);
                 }
-                test.assertTrue(!LogisticsWake.order(player, network, request, address), "packed for a crossing belt");
-                test.assertTrue(barrel.getItem(0).getCount() == 40 && packager.heldBox.isEmpty(), "inventory changed");
-                controller.beltLength = 3;
-                controller.setSpeed(128);
-                level.setBlock(machine.west(), Blocks.AIR.defaultBlockState(), 2);
-                test.assertTrue(!LogisticsWake.order(player, network, request, "@offline"), "offline recipient");
-                test.assertTrue(LogisticsWake.order(player, network, request, address), "missing port stopped native packing");
-                test.assertTrue(connection.messages().contains("[物流唤醒] 已从临时唤醒的仓库提交取货订单"),
-                    "wake order was not identified in chat");
-                test.assertTrue(barrel.getItem(0).isEmpty() && PackageItem.hasOrderData(packager.heldBox)
-                    && PackageItem.isFinal(packager.heldBox), "Create did not pack the order");
-                test.assertTrue(LogisticsWake.stock(player, network).getCountOf(iron) == 0, "submitted order left stale stock");
-                // Exercise the native launch boundary without simulating port animation or travel time.
-                level.setBlock(machine.west(), portState, 2);
-                var carrier = new TransportedItemStack(MiniPhantomItem.createLoaded(packager.heldBox));
-                packager.heldBox = ItemStack.EMPTY;
-                carrier.insertedAt = 0;
-                AirCourierBeltHooks.alignCourierLaunchStack(controller, carrier);
-                test.assertTrue(AirCourierBeltHooks.tryLaunchCourierAtEnd(controller, carrier, 2.6f), "handoff failed");
-                checkChainRoute(test, level, machine.south(3), machine.west(), controller);
-            } finally {
-                connection.close();
-            }
-        }).thenSucceed();
-    }
-
-    private static void checkChainRoute(GameTestHelper test, ServerLevel level, BlockPos machine, BlockPos flightPort,
-                                        BeltBlockEntity belt) {
-        var link = machine.south();
-        var senderPos = machine.above();
-        var receiverPos = flightPort.above();
-        var origin = senderPos.above(2);
-        var destination = origin.north(3);
-        level.setBlock(machine.east(), Blocks.BARREL.defaultBlockState(), 2);
-        level.setBlock(machine, AllBlocks.PACKAGER.getDefaultState().setValue(PackagerBlock.FACING, Direction.WEST), 2);
-        level.setBlock(link, AllBlocks.STOCK_LINK.getDefaultState().setValue(PackagerLinkBlock.FACE, AttachFace.WALL)
-            .setValue(PackagerLinkBlock.FACING, Direction.SOUTH), 2);
-        level.setBlock(senderPos, AllBlocks.PACKAGE_FROGPORT.getDefaultState(), 2);
-        level.setBlock(receiverPos, AllBlocks.PACKAGE_FROGPORT.getDefaultState(), 2);
-        level.setBlock(origin, AllBlocks.CHAIN_CONVEYOR.getDefaultState(), 2);
-        level.setBlock(destination, AllBlocks.CHAIN_CONVEYOR.getDefaultState(), 2);
-        var packager = (PackagerBlockEntity) level.getBlockEntity(machine);
-        packager.targetInventory.findNewCapability();
-        var outgoing = (ChainConveyorBlockEntity) level.getBlockEntity(origin);
-        var incoming = (ChainConveyorBlockEntity) level.getBlockEntity(destination);
-        outgoing.setSpeed(-128);
-        incoming.setSpeed(-128);
-        outgoing.connections.add(destination.subtract(origin));
-        incoming.connections.add(origin.subtract(destination));
-        var sender = (FrogportBlockEntity) level.getBlockEntity(senderPos);
-        var receiver = (FrogportBlockEntity) level.getBlockEntity(receiverPos);
-        sender.target = new ChainConveyorFrogportTarget(origin.subtract(senderPos), 180, (BlockPos) null, false);
-        receiver.target = new ChainConveyorFrogportTarget(destination.subtract(receiverPos), 270, (BlockPos) null, false);
-        receiver.addressFilter = "@*";
-        receiver.target.register(receiver, level, receiverPos);
-        var area = Warehouse.Area.at(GlobalPos.of(level.dimension(), link));
-        Warehouse.checkDispatchBounds(level, area, machine, "@WakeTest");
-        belt.beltLength = 9;
-        try {
-            Warehouse.checkDispatchBounds(level, area, machine, "@WakeTest");
-            test.fail("chain bounds check missed the receiving port's crossing launch belt");
-        } catch (Warehouse.Refusal e) {
-            test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong launch belt boundary rejection");
-        }
-        belt.beltLength = 3;
-        outgoing.connections.add(new BlockPos(16, 0, 0));
-        try {
-            Warehouse.checkDispatchBounds(level, area, machine, "@WakeTest");
-            test.fail("accepted chain extending outside the warehouse");
-        } catch (Warehouse.Refusal e) {
-            test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong chain boundary rejection");
-        }
+            }).thenSucceed();
     }
 
     @GameTest(template = "empty", timeoutTicks = 6000)
-    public static void emptyDimensionTicksOnlyWokenWarehouse(GameTestHelper test) {
+    public static void sleepingDimensionPreviewAndDispatch(GameTestHelper test) {
         var level = test.getLevel().getServer().getLevel(Level.NETHER);
         var access = (WarehouseTickAccess) level;
-        var warehouse = new ChunkPos(3, 3);
-        var other = new ChunkPos(4, 3);
-        var inside = new CountingTicker(warehouse.getMiddleBlockPosition(100));
-        var outside = new CountingTicker(other.getMiddleBlockPosition(100));
-        var lateArrival = new CountingTicker(inside.position.above());
-        var fixtureTicket = TicketType.create("logisticswake_test", java.util.Comparator.comparingLong(ChunkPos::toLong));
+        var chunk = new ChunkPos(13, 13);
+        var area = new Warehouse.Area(level.dimension(), java.util.UUID.randomUUID());
+        var tickets = new WakeTickets(level.getServer(), () -> 1, () -> 4);
         test.startSequence().thenWaitUntil(() -> test.assertTrue(access.logisticswake$isDimensionIdle(), "Nether still ticking naturally"))
+            .thenExecute(() -> level.getChunk(chunk.x, chunk.z))
+            .thenWaitUntil(() -> test.assertTrue(!WakeTickets.readable(level, chunk), "Nether fixture chunk still loaded"))
             .thenExecute(() -> {
-                level.getChunkSource().addRegionTicket(fixtureTicket, warehouse, 2, warehouse);
-            }).thenWaitUntil(() -> {
-                test.assertTrue(level.shouldTickBlocksAt(warehouse.toLong()), "warehouse ticket has not reached block ticking");
-                test.assertTrue(level.shouldTickBlocksAt(other.toLong()), "other chunk has not reached block ticking");
-            }).thenExecute(() -> {
-                level.addBlockEntityTicker(inside);
-                level.addBlockEntityTicker(outside);
-            }).thenExecuteAfter(3, () -> {
-                test.assertTrue(inside.ticks == 0 && outside.ticks == 0, "paused dimension ticked blocks without wake");
-                var login = TestPlayer.connect(test.getLevel());
-                var network = java.util.UUID.randomUUID();
-                var link = GlobalPos.of(level.dimension(), inside.position);
-                Create.LOGISTICS.linkAdded(network, link, login.player().getUUID());
-                test.assertTrue(!LogisticsWake.usesNative(login.player(), network), "idle dimension fell through to native");
-                test.assertTrue(!LogisticsWake.open(login.player(), network), "first click should wake an idle dimension");
-                test.assertTrue(login.messages().contains("[物流唤醒] 正在唤醒仓库，请稍后再次右键"), "missing cross-dimension wake notice");
-                int outsideChecksAtWake = outside.removalChecks;
-                test.runAfterDelay(2, () -> level.addBlockEntityTicker(lateArrival));
-                test.runAfterDelay(5, () -> {
-                    try (login) {
-                        test.assertTrue(inside.ticks > 0, "woken warehouse did not tick");
-                        test.assertTrue(lateArrival.ticks > 0, "new ticker did not join an already woken warehouse");
-                        test.assertTrue(outside.ticks == 0, "wake ticked an unrelated chunk");
-                        test.assertTrue(outside.removalChecks - outsideChecksAtWake <= 2,
-                            "inactive tickers were scanned on every wake tick");
-                        test.assertTrue(access.logisticswake$isDimensionIdle(), "wake reset the entire dimension idle timer");
-                        test.succeed();
-                    } finally {
-                        inside.removed = true;
-                        outside.removed = true;
-                        lateArrival.removed = true;
-                        Create.LOGISTICS.linkRemoved(network, link);
-                        level.getChunkSource().removeRegionTicket(fixtureTicket, warehouse, 2, warehouse);
-                    }
-                });
-            });
+                test.assertTrue(tickets.acquire(area), "could not reserve warehouse");
+                tickets.include(area, List.of(chunk));
+            }).thenWaitUntil(() -> test.assertTrue(tickets.ready(area), "view chunk did not load"))
+            .thenExecute(() -> {
+                try {
+                    test.assertTrue(!level.shouldTickBlocksAt(chunk.toLong()), "read-only ticket enables ticks in empty dimension");
+                    test.assertTrue(tickets.promote(area, 1, java.util.Set.of(chunk)), "dispatch did not add a stronger ticket");
+                } catch (RuntimeException failure) {
+                    tickets.release(area);
+                    throw failure;
+                }
+            }).thenWaitUntil(() -> test.assertTrue(tickets.dispatchReady(level, java.util.Set.of(chunk)), "dispatch chunk did not tick"))
+            .thenExecute(() -> {
+                tickets.demote(1);
+                test.assertTrue(tickets.ready(area), "view lost its ticket after dispatch");
+                tickets.release(area);
+            }).thenSucceed();
+    }
+    @GameTest(template = "empty", timeoutTicks = 1200)
+    public static void crossChunkDoubleChestPreview(GameTestHelper test) {
+        var chest = Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, Direction.NORTH);
+        var left = chest.setValue(ChestBlock.TYPE, ChestType.LEFT);
+        var right = chest.setValue(ChestBlock.TYPE, ChestType.RIGHT);
+        checkCrossChunkStorage(test, new ChunkPos(161, -161), left, right, 37, StorageKind.CHEST);
     }
 
+    @GameTest(template = "empty", timeoutTicks = 1200)
+    public static void crossChunkSophisticatedDoubleChestPreview(GameTestHelper test) {
+        if (!net.neoforged.fml.ModList.get().isLoaded("sophisticatedstorage")) {
+            test.succeed();
+            return;
+        }
+        var block = net.minecraft.core.registries.BuiltInRegistries.BLOCK
+            .get(net.minecraft.resources.ResourceLocation.parse("sophisticatedstorage:chest"));
+        var chest = block.defaultBlockState().setValue(ChestBlock.FACING, Direction.NORTH);
+        var left = chest.setValue(ChestBlock.TYPE, ChestType.LEFT);
+        var right = chest.setValue(ChestBlock.TYPE, ChestType.RIGHT);
+        checkCrossChunkStorage(test, new ChunkPos(193, -193), left, right, 41, StorageKind.SOPHISTICATED_CHEST);
+    }
+
+    @GameTest(template = "empty", timeoutTicks = 1200)
+    public static void crossChunkVaultPreview(GameTestHelper test) {
+        var vault = AllBlocks.ITEM_VAULT.getDefaultState().setValue(ItemVaultBlock.HORIZONTAL_AXIS, Direction.Axis.X);
+        checkCrossChunkStorage(test, new ChunkPos(179, -179), vault, vault, 49, StorageKind.VAULT);
+    }
+
+    @GameTest(template = "empty", timeoutTicks = 1200)
+    public static void crossChunkDrawerControllerPreview(GameTestHelper test) {
+        if (!net.neoforged.fml.ModList.get().isLoaded("storagedrawers")) {
+            test.succeed();
+            return;
+        }
+        var blocks = net.minecraft.core.registries.BuiltInRegistries.BLOCK;
+        var controller = blocks.get(net.minecraft.resources.ResourceLocation.parse("storagedrawers:controller")).defaultBlockState();
+        var drawer = blocks.get(net.minecraft.resources.ResourceLocation.parse("storagedrawers:oak_full_drawers_1")).defaultBlockState();
+        checkCrossChunkStorage(test, new ChunkPos(168, -168), controller, drawer, 700, StorageKind.DRAWER);
+    }
+
+    @GameTest(template = "empty", timeoutTicks = 1200)
+    public static void placedBackpackPreview(GameTestHelper test) {
+        if (!net.neoforged.fml.ModList.get().isLoaded("sophisticatedbackpacks")) {
+            test.succeed();
+            return;
+        }
+        var level = test.getLevel();
+        var machine = new ChunkPos(174, -174).getMiddleBlockPosition(115);
+        var link = machine.above();
+        var pos = machine.east();
+        var id = net.minecraft.resources.ResourceLocation.parse("sophisticatedbackpacks:backpack");
+        var block = net.minecraft.core.registries.BuiltInRegistries.BLOCK.get(id);
+        var item = net.minecraft.core.registries.BuiltInRegistries.ITEM.get(id);
+        var items = net.neoforged.neoforge.capabilities.Capabilities.ItemHandler.BLOCK;
+        var network = java.util.UUID.randomUUID();
+        var iron = new ItemStack(Items.IRON_INGOT, 53);
+        var login = TestPlayer.connect(level);
+        var player = login.player();
+        var linkPos = GlobalPos.of(level.dimension(), link);
+        test.startSequence().thenExecute(() -> {
+            level.setBlock(pos, Blocks.AIR.defaultBlockState(), 2);
+            level.setBlock(pos, block.defaultBlockState(), 2);
+            var backpack = level.getBlockEntity(pos);
+            try {
+                backpack.getClass().getMethod("setBackpack", ItemStack.class).invoke(backpack, new ItemStack(item));
+                var wrapper = backpack.getClass().getMethod("getBackpackWrapper").invoke(backpack);
+                var contents = (net.neoforged.neoforge.items.IItemHandlerModifiable)
+                    wrapper.getClass().getMethod("getInventoryHandler").invoke(wrapper);
+                contents.setStackInSlot(0, iron.copy());
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException("Could not initialize placed backpack", failure);
+            }
+            var handler = level.getCapability(items, pos, Direction.UP);
+            test.assertTrue(handler != null && handler.getStackInSlot(0).getCount() == 53, "backpack fixture did not accept stock");
+            level.setBlock(machine, AllBlocks.PACKAGER.getDefaultState().setValue(PackagerBlock.FACING, Direction.WEST), 2);
+            level.setBlock(link, AllBlocks.STOCK_LINK.getDefaultState().setValue(PackagerLinkBlock.FACE, AttachFace.FLOOR), 2);
+            var supply = (com.simibubi.create.content.logistics.packagerLink.PackagerLinkBlockEntity) level.getBlockEntity(link);
+            supply.behaviour.freqId = network;
+            Create.LOGISTICS.linkAdded(network, linkPos, player.getUUID());
+        }).thenWaitUntil(() -> test.assertTrue(LogisticsWake.open(player, network), "backpack warehouse still loading"))
+            .thenExecute(() -> {
+                try (login) {
+                    test.assertTrue(level.getCapability(items, pos, Direction.UP).getStackInSlot(0).getCount() == 53,
+                        "backpack preview changed real stock");
+                    int actual = LogisticsWake.accurateStock(player, network).getCountOf(iron);
+                    test.assertTrue(actual == 53, "backpack preview read " + actual + " instead of 53, notices " + login.messages());
+                } finally {
+                    Create.LOGISTICS.linkRemoved(network, linkPos);
+                }
+            }).thenSucceed();
+    }
+
+    private enum StorageKind { CHEST, SOPHISTICATED_CHEST, VAULT, DRAWER }
+
+    private static void checkCrossChunkStorage(GameTestHelper test, ChunkPos first, BlockState entry,
+                                               BlockState storage, int amount, StorageKind kind) {
+        var level = test.getLevel();
+        var network = java.util.UUID.randomUUID();
+        var machine = new BlockPos(first.getMaxBlockX() - 1, 115, first.getMiddleBlockZ());
+        var link = machine.above();
+        var linkPos = GlobalPos.of(level.dimension(), link);
+        var other = machine.east(2);
+        var second = new ChunkPos(other);
+        var iron = new ItemStack(Items.IRON_INGOT, amount);
+        var login = TestPlayer.connect(level);
+        var player = login.player();
+        var items = net.neoforged.neoforge.capabilities.Capabilities.ItemHandler.BLOCK;
+        test.startSequence().thenExecute(() -> {
+            level.setBlock(machine.east(), Blocks.AIR.defaultBlockState(), 2);
+            level.setBlock(other, Blocks.AIR.defaultBlockState(), 2);
+            level.setBlock(machine.east(), entry, 2);
+            level.setBlock(other, storage, 2);
+            level.setBlock(machine, AllBlocks.PACKAGER.getDefaultState().setValue(PackagerBlock.FACING, Direction.WEST), 2);
+            level.setBlock(link, AllBlocks.STOCK_LINK.getDefaultState().setValue(PackagerLinkBlock.FACE, AttachFace.FLOOR), 2);
+            var supply = (com.simibubi.create.content.logistics.packagerLink.PackagerLinkBlockEntity) level.getBlockEntity(link);
+            supply.behaviour.freqId = network;
+            switch (kind) {
+                case DRAWER -> {
+                    var handler = level.getCapability(items, other, Direction.UP);
+                    test.assertTrue(handler != null && handler.insertItem(1, iron.copy(), false).isEmpty(),
+                        "drawer fixture did not accept its test stock");
+                }
+                case CHEST -> ((ChestBlockEntity) level.getBlockEntity(other)).setItem(0, iron.copy());
+                case SOPHISTICATED_CHEST -> {
+                    var main = level.getBlockEntity(other);
+                    var part = level.getBlockEntity(machine.east());
+                    try {
+                        part.getClass().getMethod("joinWithChest", main.getClass()).invoke(part, main);
+                        var wrapper = main.getClass().getMethod("getStorageWrapper").invoke(main);
+                        var inventory = (net.neoforged.neoforge.items.IItemHandlerModifiable)
+                            wrapper.getClass().getMethod("getInventoryHandler").invoke(wrapper);
+                        inventory.setStackInSlot(30, iron.copy());
+                    } catch (ReflectiveOperationException failure) {
+                        throw new IllegalStateException("Could not join sophisticated chests", failure);
+                    }
+                }
+                case VAULT -> {
+                    var controller = (ItemVaultBlockEntity) level.getBlockEntity(machine.east());
+                    var part = (ItemVaultBlockEntity) level.getBlockEntity(other);
+                    controller.setHeight(2);
+                    controller.preventConnectivityUpdate();
+                    controller.notifyMultiUpdated();
+                    part.setController(machine.east());
+                    part.preventConnectivityUpdate();
+                    part.getInventoryOfBlock().setStackInSlot(0, iron.copy());
+                }
+            }
+            Create.LOGISTICS.linkAdded(network, linkPos, player.getUUID());
+        }).thenWaitUntil(() -> test.assertTrue(!WakeTickets.readable(level, second), "fixture chunk still loaded"))
+            .thenWaitUntil(() -> test.assertTrue(LogisticsWake.open(player, network), "warehouse still loading"))
+            .thenExecute(() -> {
+                try (login) {
+                    test.assertTrue(WakeTickets.readable(level, second), "second storage chunk never loaded");
+                    test.assertTrue(!level.getChunkSource().isPositionTicking(second.toLong()), "extra storage chunk was promoted for viewing");
+                    for (int i = 0; i < 3; i++) {
+                        int actual = LogisticsWake.accurateStock(player, network).getCountOf(iron);
+                        if (actual != amount) {
+                            var stockLink = (com.simibubi.create.content.logistics.packagerLink.PackagerLinkBlockEntity)
+                                level.getBlockEntity(link);
+                            var packager = (PackagerBlockEntity) level.getBlockEntity(machine);
+                            var handler = packager.targetInventory.getInventory();
+                            test.fail("expected " + amount + " in preview, got " + actual + ", same network "
+                                + network.equals(stockLink.behaviour.freqId) + ", target " + packager.targetInventory.getTarget()
+                                + ", slots " + (handler == null ? "missing" : handler.getSlots())
+                                + ", native " + LogisticsWake.usesNative(player, network) + ", notices " + login.messages());
+                        }
+                    }
+                    ItemStack stored = switch (kind) {
+                        case DRAWER -> level.getCapability(items, other, Direction.UP).getStackInSlot(1);
+                        case CHEST -> ((ChestBlockEntity) level.getBlockEntity(other)).getItem(0);
+                        case SOPHISTICATED_CHEST -> level.getCapability(items, other, Direction.UP).getStackInSlot(30);
+                        case VAULT -> ((ItemVaultBlockEntity) level.getBlockEntity(other)).getInventoryOfBlock().getStackInSlot(0);
+                    };
+                    test.assertTrue(stored.getCount() == amount, "preview changed real inventory");
+                } finally {
+                    Create.LOGISTICS.linkRemoved(network, linkPos);
+                }
+            }).thenSucceed();
+    }
     private static final class CountingTicker implements TickingBlockEntity {
         private final BlockPos position;
         private int ticks;
-        private int removalChecks;
         private boolean removed;
 
         private CountingTicker(BlockPos position) { this.position = position; }
         @Override public void tick() { ticks++; }
-        @Override public boolean isRemoved() {
-            removalChecks++;
-            return removed;
-        }
+        @Override public boolean isRemoved() { return removed; }
         @Override public BlockPos getPos() { return position; }
         @Override public String getType() { return "logisticswake:counting"; }
+    }
+
+    @GameTest(template = "empty")
+    public static void dispatchFindsCrossChunkChain(GameTestHelper test) {
+        var level = test.getLevel();
+        var chunk = new ChunkPos(185, -185);
+        var machine = new BlockPos(chunk.getMaxBlockX() - 1, 115, chunk.getMaxBlockZ() - 1);
+        var senderPos = machine.above();
+        var origin = senderPos.above(2);
+        var destination = origin.east(4);
+        level.setBlock(senderPos, AllBlocks.PACKAGE_FROGPORT.getDefaultState(), 2);
+        level.setBlock(origin, AllBlocks.CHAIN_CONVEYOR.getDefaultState(), 2);
+        level.setBlock(destination, AllBlocks.CHAIN_CONVEYOR.getDefaultState(), 2);
+        var outgoing = (ChainConveyorBlockEntity) level.getBlockEntity(origin);
+        var incoming = (ChainConveyorBlockEntity) level.getBlockEntity(destination);
+        outgoing.connections.add(destination.subtract(origin));
+        incoming.connections.add(origin.subtract(destination));
+        var frog = (FrogportBlockEntity) level.getBlockEntity(senderPos);
+        frog.target = new ChainConveyorFrogportTarget(origin.subtract(senderPos), 180, java.util.Optional.empty(), false);
+        var receiverPos = destination.below(2).south(3);
+        level.setBlock(receiverPos, AllBlocks.PACKAGE_FROGPORT.getDefaultState(), 2);
+        var receiver = (FrogportBlockEntity) level.getBlockEntity(receiverPos);
+        receiver.target = new ChainConveyorFrogportTarget(destination.subtract(receiverPos), 180, java.util.Optional.empty(), false);
+        receiver.acceptsPackages = true;
+        receiver.addressFilter = "@*";
+        incoming.loopPorts.clear();
+        incoming.travelPorts.clear();
+        var footprint = new Warehouse.Footprint(pos -> level.getChunk(pos.x, pos.z) != null);
+        Warehouse.findDispatchChunks(level, footprint, machine, "@WakeTest");
+        test.assertTrue(footprint.working.equals(java.util.Set.of(chunk, new ChunkPos(destination), new ChunkPos(receiverPos))),
+            "dispatch omitted a cross-chunk chain or unregistered receiving frogport");
+        test.succeed();
     }
 
     @GameTest(template = "empty", timeoutTicks = 600)
@@ -272,7 +396,7 @@ public final class WakeGameTests {
                 test.assertTrue(login.messages().stream().noneMatch(message -> message.startsWith("[物流唤醒]")),
                     "native open got a wake notice");
                 Create.LOGISTICS.linkAdded(network, unloaded, login.player().getUUID());
-                test.assertTrue(LogisticsWake.usesNative(login.player(), network), "unloaded secondary warehouse blocked native logistics");
+                test.assertTrue(!LogisticsWake.usesNative(login.player(), network), "unloaded supplier was silently omitted");
             } finally {
                 Create.LOGISTICS.linkRemoved(network, one);
                 Create.LOGISTICS.linkRemoved(network, two);
@@ -310,90 +434,58 @@ public final class WakeGameTests {
         }
     }
 
-    @GameTest(template = "empty", timeoutTicks = 600)
-    public static void remoteBlockTicking(GameTestHelper test) {
-        var level = test.getLevel();
-        var pos = new ChunkPos(137, -137);
-        var key = new Warehouse.Area(level.dimension(), pos);
-        var tickets = new WakeTickets(level.getServer(), () -> 16);
-        tickets.acquire(key);
-        test.succeedWhen(() -> {
-            test.assertTrue(tickets.ready(key), "remote ticket did not reach block ticking");
-            test.assertTrue(!level.isPositionEntityTicking(pos.getMiddleBlockPosition(64)), "unexpected entity ticking");
-            tickets.release(key);
-        });
-    }
-
     @GameTest(template = "empty")
     public static void warehouseLimitAndSharedChunkTickets(GameTestHelper test) {
         var level = test.getLevel();
         var center = new ChunkPos(136, -136);
-        var one = new Warehouse.Area(level.dimension(), center);
-        var two = one.withSide(2);
-        var three = one.withSide(3);
-        test.assertTrue(two.chunks().count() == 4 && three.chunks().count() == 9, "wrong square sizes");
-        var edge = new ChunkPos(center.x + 1, center.z + 1).getMiddleBlockPosition(90);
-        test.assertTrue(two.check(edge).equals(edge), "2x2 rejected its east-south corner");
+        var next = new ChunkPos(center.x + 1, center.z);
+        var extra = new ChunkPos(center.x + 2, center.z);
+        var sameLink = java.util.Set.of(GlobalPos.of(level.dimension(), center.getMiddleBlockPosition(64)));
+        var first = Warehouse.areaFor(java.util.UUID.randomUUID(), sameLink);
+        var second = Warehouse.areaFor(java.util.UUID.randomUUID(), sameLink);
+        var spare = new Warehouse.Area(level.dimension(), java.util.UUID.randomUUID());
+        var tickets = new WakeTickets(level.getServer(), () -> 2, () -> 2);
+        test.assertTrue(tickets.acquire(first) && tickets.acquire(second), "warehouse quota too small");
+        test.assertTrue(!tickets.acquire(spare), "warehouse quota was exceeded");
+        tickets.include(first, List.of(center, next));
+        tickets.include(second, List.of(next));
+        test.assertTrue(tickets.chunks() == 2, "overlap did not share view tickets");
         try {
-            one.check(edge);
-            test.fail("1x1 accepted the same corner");
+            tickets.include(first, List.of(extra));
+            test.fail("warehouse exceeded its chunk limit");
         } catch (Warehouse.Refusal e) {
-            test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong boundary notice");
+            test.assertTrue(e.getMessage().contains("3 个区块"), "wrong chunk limit notice");
         }
-        test.assertTrue(three.contains(new ChunkPos(center.x - 1, center.z - 1)), "3x3 was not centered");
-        var firstLink = GlobalPos.of(level.dimension(), center.getMiddleBlockPosition(90));
-        var nearbyLink = GlobalPos.of(level.dimension(), edge);
-        var nearby = Warehouse.supplyBounds(java.util.Set.of(firstLink, nearbyLink));
-        test.assertTrue(nearby.fits(nearby.anchor().withSide(2)), "neighboring suppliers should share a 2x2 warehouse");
-        test.assertTrue(!nearby.fits(nearby.anchor()), "neighboring suppliers cannot fit in 1x1");
-        var gapLink = GlobalPos.of(level.dimension(), new ChunkPos(center.x + 2, center.z).getMiddleBlockPosition(90));
-        var acrossGap = Warehouse.supplyBounds(java.util.Set.of(firstLink, gapLink));
-        test.assertTrue(!acrossGap.fits(acrossGap.anchor().withSide(2)), "2x2 accepted suppliers separated by a chunk");
-        test.assertTrue(acrossGap.fits(acrossGap.anchor().withSide(3)), "3x3 rejected separated suppliers within range");
-        var bounds = new com.simibubi.create.api.packager.InventoryIdentifier.Bounds(
-            net.minecraft.world.level.levelgen.structure.BoundingBox.fromCorners(center.getMiddleBlockPosition(90), edge));
-        Warehouse.checkInventoryBounds(two, bounds);
-        try {
-            Warehouse.checkInventoryBounds(one, bounds);
-            test.fail("accepted a vault extending beyond its wake area");
-        } catch (Warehouse.Refusal e) {
-            test.assertTrue(Warehouse.OUTSIDE.equals(e.getMessage()), "wrong storage boundary notice");
-        }
-
-        var cap = new java.util.concurrent.atomic.AtomicInteger(3);
-        var tickets = new WakeTickets(level.getServer(), cap::get);
-        var second = new Warehouse.Area(level.dimension(), new ChunkPos(center.x + 3, center.z), 2);
-        var third = new Warehouse.Area(level.dimension(), new ChunkPos(center.x + 6, center.z), 2);
-        var overlapping = new Warehouse.Area(level.dimension(), new ChunkPos(center.x + 1, center.z), 2);
-        test.assertTrue(tickets.acquire(two) && tickets.acquire(second) && tickets.acquire(third), "2x2 areas do not fit");
-        test.assertTrue(tickets.warehouses() == 3 && tickets.chunks() == 12, "limit measured chunks instead of warehouses");
-        test.assertTrue(tickets.resolve(one, 3).equals(two), "active warehouse changed size");
-        test.assertTrue(!tickets.acquire(overlapping) && tickets.chunks() == 12, "fourth warehouse exceeded limit");
-        cap.set(4);
-        test.assertTrue(tickets.acquire(overlapping) && tickets.chunks() == 14, "overlap did not share tickets");
-        tickets.release(two);
-        test.assertTrue(tickets.warehouses() == 3 && tickets.chunks() == 12, "shared chunks released too soon");
-        tickets.release(overlapping);
+        test.assertTrue(tickets.chunks() == 2, "failed expansion changed the ticket set");
+        tickets.release(first);
+        test.assertTrue(tickets.chunks() == 1, "shared view was released too early");
         tickets.release(second);
-        tickets.release(third);
-        test.assertTrue(tickets.warehouses() == 0 && tickets.chunks() == 0, "tickets leaked");
+        test.assertTrue(tickets.warehouses() == 0 && tickets.chunks() == 0, "view tickets leaked");
+        test.succeed();
+    }
 
-        var dispatcher = level.getServer().getCommands().getDispatcher();
-        var owner = level.getServer().createCommandSourceStack();
-        for (String key : List.of("cooldownSeconds", "maxHoldSeconds", "maxWarehouses", "wakeChunkSide", "idleReleaseSeconds")) {
-            int value = switch (key) {
-                case "cooldownSeconds" -> 60;
-                case "maxHoldSeconds" -> 300;
-                case "maxWarehouses" -> 3;
-                case "idleReleaseSeconds" -> 30;
-                default -> 1;
-            };
-            try {
-                test.assertTrue(dispatcher.execute("logisticswake config " + key + " " + value, owner) == 1,
-                    "could not apply " + key);
-            } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
-                test.fail(e.getMessage());
+    @GameTest(template = "empty")
+    public static void overLimitChannelNeverOpens(GameTestHelper test) {
+        var level = test.getLevel();
+        int limit = 16; // The test server uses the default warehouse limit.
+        var network = java.util.UUID.randomUUID();
+        var links = new ArrayList<GlobalPos>();
+        try (var login = TestPlayer.connect(level)) {
+            for (int index = 0; index <= limit; index++) {
+                var chunk = new ChunkPos(240 + index, -240);
+                var link = GlobalPos.of(level.dimension(), chunk.getMiddleBlockPosition(110));
+                links.add(link);
+                Create.LOGISTICS.linkAdded(network, link, login.player().getUUID());
             }
+            test.assertTrue(!LogisticsWake.open(login.player(), network), "over-limit channel opened");
+            String expected = "仓库至少需要 " + (limit + 1) + " 个区块，当前上限为 " + limit;
+            test.assertTrue(login.messages().stream().anyMatch(message -> message.contains(expected)),
+                "chunk limit notice was missing: " + login.messages());
+            for (GlobalPos link : links) {
+                test.assertTrue(!WakeTickets.readable(level, new ChunkPos(link.pos())), "over-limit channel began loading");
+            }
+        } finally {
+            for (GlobalPos link : links) Create.LOGISTICS.linkRemoved(network, link);
         }
         test.succeed();
     }

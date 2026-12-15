@@ -2,12 +2,14 @@ package io.github.finkkk.logisticswake;
 
 import com.google.common.collect.LinkedListMultimap;
 import com.simibubi.create.content.logistics.box.PackageItem;
+import com.simibubi.create.content.logistics.crate.BottomlessItemHandler;
 import com.simibubi.create.content.logistics.packager.*;
 import com.simibubi.create.content.logistics.packagerLink.*;
 import com.simibubi.create.content.logistics.stockTicker.PackageOrderWithCrafts;
 import com.yision.phantom.logistics.address.PhantomAddressRules;
 import com.yision.phantom.logistics.courier.AirCourierDimensionRules;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.item.ItemStack;
 import org.apache.commons.lang3.mutable.MutableBoolean;
 import java.util.*;
@@ -22,17 +24,23 @@ final class Orders {
     Orders(List<Supply> suppliers) {
         suppliers.sort(Comparator.comparingInt(supply -> supply.link().behaviour.redstonePower));
         List<IdentifiedInventory> seen = new ArrayList<>();
+        Set<BlockPos> storages = new HashSet<>();
         for (Supply supply : suppliers) {
             var machine = supply.machine();
             if (seen.stream().anyMatch(machine::isTargetingSameInventory)) continue;
+            if (supply.storage() != null && !storages.add(supply.storage())) continue;
             var inventory = supply.inventory();
             seen.add(inventory);
             var handler = inventory.handler();
             InventorySummary available = new InventorySummary();
-            // Only advertise stock the interface allows us to extract.
-            for (int slot = 0; slot < handler.getSlots(); slot++) {
-                var stack = handler.extractItem(slot, 64, true);
-                if (!stack.isEmpty()) available.add(stack.copy());
+            // Reading stock must not invoke any extraction path.
+            if (handler instanceof BottomlessItemHandler) {
+                available.add(handler.getStackInSlot(0).copy(), 1_000_000_000);
+            } else {
+                for (int slot = 0; slot < handler.getSlots(); slot++) {
+                    var stack = handler.getStackInSlot(slot);
+                    if (!stack.isEmpty()) available.add(stack.copyWithCount(1), Math.min(stack.getCount(), 1_000_000_000));
+                }
             }
             stock.add(available);
             stock.contributingLinks++;
@@ -84,8 +92,35 @@ final class Orders {
 
     int machines() { return plan.size(); }
 
-    void checkDispatchBounds(ServerLevel level, Area area, String address) {
-        for (var machine : plan.keySet()) Warehouse.checkDispatchBounds(level, area, machine.getBlockPos(), address);
+    void findDispatchChunks(ServerLevel level, Footprint footprint, String address) {
+        for (var machine : plan.keySet()) Warehouse.findDispatchChunks(level, footprint, machine.getBlockPos(), address);
+    }
+
+    void checkExtractable() {
+        for (var entry : plan.entrySet()) {
+            var handler = entry.getKey().targetInventory.getInventory();
+            if (handler == null) throw new Refusal(SHORT);
+            if (handler instanceof BottomlessItemHandler) continue;
+            try {
+                for (var line : entry.getValue()) {
+                    int remaining = line.amount();
+                    for (int slot = 0; remaining > 0 && slot < handler.getSlots(); slot++) {
+                        var stored = handler.getStackInSlot(slot);
+                        if (!ItemStack.isSameItemSameComponents(line.item(), stored)) continue;
+                        int probe = Math.min(64, Math.min(stored.getMaxStackSize(), Math.min(stored.getCount(), remaining)));
+                        var extracted = handler.extractItem(slot, probe, true);
+                        if (!ItemStack.isSameItemSameComponents(line.item(), extracted)) continue;
+                        remaining -= extracted.getCount() >= probe ? Math.min(remaining, stored.getCount()) : extracted.getCount();
+                    }
+                    if (remaining > 0) throw new Refusal("部分货物无法从容器取出，订单已取消");
+                }
+            } catch (Refusal expected) {
+                throw expected;
+            } catch (RuntimeException failure) {
+                com.mojang.logging.LogUtils.getLogger().warn("Could not validate extraction at {}", entry.getKey().getBlockPos(), failure);
+                throw new Refusal("容器取货验证失败，订单已取消");
+            }
+        }
     }
 
     void send(int id, String address, PackageOrderWithCrafts order) {

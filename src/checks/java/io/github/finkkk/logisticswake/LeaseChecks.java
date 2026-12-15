@@ -37,8 +37,8 @@ public class LeaseChecks {
         check(l.open(a, "A", 500) == READY);
         check(l.open(b, "A", 510) == READY);
         check(tickets.readyChecks == checksWhenReady);
-        check(l.confirm(a));
-        check(!l.confirm(a));
+        check(l.confirm(a, 20));
+        check(!l.confirm(a, 21));
         check(l.count() == 1 && l.players() == 2);
         l.tick(620, id -> true, expired::add);
         check(l.players() == 1 && l.remaining(a, 620) == 1200);
@@ -46,7 +46,7 @@ public class LeaseChecks {
         check(tickets.held.isEmpty());
         check(l.open(a, "B", 1819) == COOLDOWN);
         check(l.open(a, "B", 1820) == READY);
-        check(l.confirm(a));
+        check(l.confirm(a, 1820));
         l.begin(a, 11, 2);
         var first = new Leases.Part(0, 0);
         var last = new Leases.Part(0, 1);
@@ -71,7 +71,7 @@ public class LeaseChecks {
         l.tick(3901, id -> true, expired::add);
         check(l.count() == 0 && l.remaining(a, 3901) == 1200);
         check(l.open(b, "A", 4000) == READY);
-        l.confirm(b);
+        l.confirm(b, 4000);
         l.begin(b, 14, 1);
         l.logout(b, 4100);
         check(l.active(b, 4100) == null && l.count() == 1);
@@ -91,7 +91,7 @@ public class LeaseChecks {
         var idle = new java.util.concurrent.atomic.AtomicLong(600);
         var live = new Leases<>(tickets, hold::get, cooldown::get, idle::get);
         check(live.open(a, "A", 0) == READY);
-        live.confirm(a);
+        live.confirm(a, 0);
         live.begin(a, 1, 1);
         hold.set(620);
         check(live.open(a, "A", 620) == MAX_HOLD);
