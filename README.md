@@ -73,4 +73,4 @@ macOS 或 Linux 使用 `./gradlew build`。产物位于 `build/libs/`，构建�
 - 服务器在空维度中复用唤醒区块的方块实体列表。打开同一仓库的玩家共享最多 20 个服务器刻的库存快照，提交订单时仍会重查库存、发货区域和多方块容器边界。
 - 第三方存储的库存取决于它公开的槽位和数量。拥有独立远程网络的其他存储系统需要对应范围接口，才能发现它的全部远端节点。
 
-开发环境可通过 `gradlew.bat runGameTestServer` 启动 GameTest。若开发启动器未发现两个前置，将它们放入 `run-gametest/mods/`。完整需求及联机验收清单见 [设计文档](%E7%89%A9%E6%B5%81%E5%94%A4%E9%86%92.md)。
+开发环境可通过 `gradlew.bat runGameTestServer` 启动 GameTest。若开发启动器未发现两个前置，将它们放入 `run-gametest/mods/`。
